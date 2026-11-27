@@ -444,7 +444,6 @@
     <div class="lobby-card" id="lobby-main-view">
       <div class="lobby-title">ROCKPORT SPRINT</div>
       <div class="lobby-subtitle">1V1 STREET CIRCUIT SHOWDOWN</div>
-      <div class="lobby-subtitle">Game by GTC!</div>
 
       <div class="section-label">Driver Alias</div>
       <input type="text" id="player-name-input" class="lobby-input" maxlength="12" placeholder="RAZOR" value="RACER">
@@ -522,25 +521,39 @@
   </div>
 </div>
 
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
 import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
 import { getFirestore, doc, setDoc, getDoc, updateDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
 /**
- * ROCKPORT SPRINT - 2D Top-Down Street Racing (1v1 Online Multiplayer + Solo AI)
- * Inspired by Need for Speed: Most Wanted
+ * ROCKPORT SPRINT - NFS Most Wanted Inspired Top-Down Street Circuit + 1v1 Multiplayer
+ * Features:
+ * - Preloaded medium-sized 2800x2100 street circuit rendered to an offscreen buffer
+ * - Catmull-Rom closed spline road with red/white apex curbs, concrete barriers, buildings, trees, and start gantry
+ * - Arcade drift physics (lateral velocity slip, persistent tire skid marks, smoke particles, nitrous boost flames)
+ * - 1v1 Online Multiplayer with invite link sharing, live telemetry interpolation, car collisions, and solo AI mode
  */
 
-// --- FIREBASE INITIALIZATION ---
+// --- FIREBASE MULTIPLAYER SETUP ---
 const appId = typeof __app_id !== 'undefined' ? __app_id : 'rockport-sprint-default';
 const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+
 let db = null;
 let auth = null;
 let currentUser = null;
+let usePeerJsMP = false;
+let peerInstance = null;
+let peerConn = null;
+let localRoomState = null;
 
 async function initFirebase() {
-  if (!firebaseConfig) return;
+  if (!firebaseConfig) {
+    usePeerJsMP = true;
+    currentUser = { uid: 'p2p-' + Math.random().toString(36).slice(2, 9) };
+    return;
+  }
   try {
     const app = initializeApp(firebaseConfig);
     auth = getAuth(app);
@@ -553,42 +566,45 @@ async function initFirebase() {
       currentUser = cred.user;
     }
   } catch (err) {
-    console.warn("Multiplayer init warning:", err);
+    console.warn("Switching to direct PeerJS online multiplayer:", err);
+    usePeerJsMP = true;
+    currentUser = { uid: 'p2p-' + Math.random().toString(36).slice(2, 9) };
   }
 }
 
 // Car Livery Presets
 const LIVERIES = [
-  { name: 'Silver/Blue', primary: '#e2e8f0', stripe: '#0284c7', accent: '#cbd5e1' },
-  { name: 'Crimson Red', primary: '#dc2626', stripe: '#181b20', accent: '#991b1b' },
-  { name: 'Neon Green',  primary: '#16a34a', stripe: '#0f172a', accent: '#15803d' },
-  { name: 'Sunburst',    primary: '#eab308', stripe: '#181b20', accent: '#ca8a04' },
-  { name: 'Stealth',     primary: '#1e293b', stripe: '#ff6b00', accent: '#0f172a' }
+  { body: '#e2e8f0', stripe: '#0284c7', name: 'M3 GTR Silver' },
+  { body: '#dc2626', stripe: '#181b20', name: 'Crimson Viper' },
+  { body: '#16a34a', stripe: '#0f172a', name: 'Toxic Green' },
+  { body: '#eab308', stripe: '#181b20', name: 'Sunburst Gold' },
+  { body: '#1e293b', stripe: '#ff6b00', name: 'Stealth Carbon' }
 ];
 
 // Multiplayer State
 let gameMode = 'solo'; // 'solo' | 'mp'
-let mpRole = null;     // 'host' | 'guest'
+let mpRole = null; // 'host' | 'guest'
 let roomCode = null;
 let roomUnsubscribe = null;
-let selectedLiveryIdx = 0;
 let playerName = 'RACER';
-let opponentName = 'RIVAL';
+let selectedLiveryIdx = 0;
+let opponentName = 'RAZOR (AI)';
 let opponentLiveryIdx = 1;
-let lastSyncTime = 0;
+let lastSyncSend = 0;
 let networkPingMs = 0;
+let activeRound = 0;
 
+// --- CANVAS & WORLD CONSTANTS ---
 const canvas = document.getElementById('gameCanvas');
 const ctx = canvas.getContext('2d');
 
-// Medium-Sized Urban Map Dimensions
 const WORLD_W = 2800;
 const WORLD_H = 2100;
-const ROAD_HALF_W = 86;      // Total road width = 172px
-const BARRIER_HALF_W = 104;  // Concrete wall boundary
+const ROAD_HALF_WIDTH = 92; // Asphalt half-width
+const WALL_HALF_WIDTH = 122; // Outer concrete barrier distance
 const TOTAL_LAPS = 3;
 
-// Offscreen Preloaded Map & Persistent Tire Skid Layer
+// Offscreen pre-rendered map & persistent skid mark layer
 const mapCanvas = document.createElement('canvas');
 mapCanvas.width = WORLD_W;
 mapCanvas.height = WORLD_H;
@@ -599,77 +615,62 @@ skidCanvas.width = WORLD_W;
 skidCanvas.height = WORLD_H;
 const skidCtx = skidCanvas.getContext('2d');
 
-// Responsive Viewport Sizing
-let viewW = window.innerWidth;
-let viewH = window.innerHeight;
-
-function resizeCanvas() {
-  viewW = window.innerWidth;
-  viewH = window.innerHeight;
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  canvas.width = viewW * dpr;
-  canvas.height = viewH * dpr;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-}
-window.addEventListener('resize', resizeCanvas);
-resizeCanvas();
-
-// Medium-Sized Rockport Street Circuit Control Points (Closed Loop)
-const TRACK_CONTROL_POINTS = [
-  { x: 750,  y: 1750 }, // 0: Start/Finish Straight Entry
-  { x: 1450, y: 1750 }, // 1: Main Straight Mid
-  { x: 2150, y: 1750 }, // 2: Turn 1 Braking Zone
-  { x: 2450, y: 1480 }, // 3: Sweeping Right-Hander
-  { x: 2380, y: 1050 }, // 4: East Chicane Entry
-  { x: 1950, y: 950  }, // 5: East Chicane Apex
-  { x: 2320, y: 650  }, // 6: North-East Fast Bend
-  { x: 2180, y: 340  }, // 7: North Industrial Straight
-  { x: 1550, y: 310  }, // 8: North Hairpin Entry
-  { x: 1220, y: 560  }, // 9: Midfield Technical S-Curve 1
-  { x: 960,  y: 350  }, // 10: Midfield Technical S-Curve 2
-  { x: 480,  y: 420  }, // 11: West Downtown Corner
-  { x: 360,  y: 880  }, // 12: West Boulevard
-  { x: 640,  y: 1180 }, // 13: Inner Park Chicane
-  { x: 380,  y: 1480 }  // 14: Final Corner onto Main Straight
+// --- CIRCUIT WAYPOINTS (Medium-sized NFS style street circuit) ---
+const controlPoints = [
+  { x: 650, y: 1750 }, // 0: Start/Finish Straight West
+  { x: 1400, y: 1750 }, // 1: Start/Finish Line Mid
+  { x: 2150, y: 1750 }, // 2: End of Main Straight
+  { x: 2480, y: 1520 }, // 3: Turn 1 Sweeping Right Entry
+  { x: 2450, y: 1120 }, // 4: East Highway Section
+  { x: 2050, y: 980 }, // 5: Fast Chicane Entry
+  { x: 2350, y: 650 }, // 6: Chicane Exit
+  { x: 2220, y: 340 }, // 7: North-East Industrial Corner
+  { x: 1680, y: 310 }, // 8: North Straightaway
+  { x: 1320, y: 580 }, // 9: Downtown Dip
+  { x: 960, y: 330 }, // 10: North-West Overpass Bend
+  { x: 430, y: 420 }, // 11: West Hairpin Entry
+  { x: 340, y: 840 }, // 12: West Hairpin Apex
+  { x: 740, y: 1060 }, // 13: Technical S-Bend In
+  { x: 410, y: 1360 }, // 14: Technical S-Bend Out
+  { x: 420, y: 1640 } // 15: Final Corner onto Main Straight
 ];
 
-// Precomputed Spline Lookup Table
-let trackSamples = [];
+let trackSamples = []; // High-resolution sampled points along the closed spline
 let totalTrackLength = 0;
+let sceneries = { buildings: [], trees: [], streetLights: [] };
 
-// Game State
+// --- INPUT HANDLING ---
 const keys = {};
-let player, ai;
-let particles = [];
-let gameState = 'loading'; // 'loading' | 'lobby' | 'countdown' | 'racing' | 'finished'
-let countdown = 3;
-let raceTimer = 0;
-let raceStartTimestamp = 0;
-let winner = null;
-let camera = { x: 1100, y: 1750, zoom: 1, shake: 0 };
-
-// Input Listeners
-window.addEventListener('keydown', (e) => {
+window.addEventListener('keydown', e => {
   if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
   const k = e.key.toLowerCase();
   keys[k] = true;
   if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(k)) {
     e.preventDefault();
   }
-  if (k === 'r' && gameMode === 'solo' && (gameState === 'racing' || gameState === 'finished' || gameState === 'countdown')) {
+  if (k === 'r' && isLoaded && gameMode === 'solo' && document.getElementById('lobby-overlay').style.display === 'none') {
     resetRace();
   }
 });
 
-window.addEventListener('keyup', (e) => {
-  keys[e.key.toLowerCase()] = false;
+window.addEventListener('keyup', e => {
+  const k = e.key.toLowerCase();
+  keys[k] = false;
 });
 
-// Touch Button Bindings
+// Touch button bindings
 document.querySelectorAll('.t-btn').forEach(btn => {
   const k = btn.dataset.key;
-  const press = (e) => { e.preventDefault(); keys[k] = true; btn.classList.add('active'); };
-  const release = (e) => { e.preventDefault(); keys[k] = false; btn.classList.remove('active'); };
+  const press = (e) => {
+    e.preventDefault();
+    keys[k] = true;
+    btn.classList.add('active');
+  };
+  const release = (e) => {
+    e.preventDefault();
+    keys[k] = false;
+    btn.classList.remove('active');
+  };
   btn.addEventListener('touchstart', press, { passive: false });
   btn.addEventListener('touchend', release, { passive: false });
   btn.addEventListener('touchcancel', release, { passive: false });
@@ -678,9 +679,15 @@ document.querySelectorAll('.t-btn').forEach(btn => {
   btn.addEventListener('mouseleave', release);
 });
 
-/**
- * Catmull-Rom Spline Interpolation for Smooth Track Geometry
- */
+// Responsive canvas sizing
+function resizeCanvas() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+}
+window.addEventListener('resize', resizeCanvas);
+resizeCanvas();
+
+// --- SPLINE & GEOMETRY HELPERS ---
 function catmullRom(p0, p1, p2, p3, t) {
   const t2 = t * t;
   const t3 = t2 * t;
@@ -690,664 +697,596 @@ function catmullRom(p0, p1, p2, p3, t) {
   };
 }
 
-function buildSplineData() {
-  const rawPoints = [];
-  const n = TRACK_CONTROL_POINTS.length;
-  const stepsPerSegment = 60;
+function buildTrackSpline() {
+  trackSamples = [];
+  const n = controlPoints.length;
+  const stepsPerSegment = 45;
 
   for (let i = 0; i < n; i++) {
-    const p0 = TRACK_CONTROL_POINTS[(i - 1 + n) % n];
-    const p1 = TRACK_CONTROL_POINTS[i];
-    const p2 = TRACK_CONTROL_POINTS[(i + 1) % n];
-    const p3 = TRACK_CONTROL_POINTS[(i + 2) % n];
+    const p0 = controlPoints[(i - 1 + n) % n];
+    const p1 = controlPoints[i];
+    const p2 = controlPoints[(i + 1) % n];
+    const p3 = controlPoints[(i + 2) % n];
 
     for (let s = 0; s < stepsPerSegment; s++) {
       const t = s / stepsPerSegment;
-      rawPoints.push(catmullRom(p0, p1, p2, p3, t));
+      const pt = catmullRom(p0, p1, p2, p3, t);
+      trackSamples.push({ x: pt.x, y: pt.y, dist: 0, angle: 0, nx: 0, ny: 0 });
     }
   }
 
-  // Resample at uniform arc-length intervals (~12px per sample)
-  trackSamples = [];
+  // Compute cumulative distance, tangents, and normals
   let accumDist = 0;
-  trackSamples.push({ x: rawPoints[0].x, y: rawPoints[0].y, dist: 0 });
-
-  for (let i = 1; i < rawPoints.length; i++) {
-    const prev = rawPoints[i - 1];
-    const curr = rawPoints[i];
-    const d = Math.hypot(curr.x - prev.x, curr.y - prev.y);
-    accumDist += d;
-    if (accumDist >= 12) {
-      trackSamples.push({ x: curr.x, y: curr.y, dist: 0 });
-      accumDist = 0;
-    }
-  }
-
-  // Compute tangents, normals, curvature, and normalized progress [0..1)
-  totalTrackLength = 0;
-  const count = trackSamples.length;
-  for (let i = 0; i < count; i++) {
-    const prev = trackSamples[(i - 1 + count) % count];
+  const len = trackSamples.length;
+  for (let i = 0; i < len; i++) {
     const curr = trackSamples[i];
-    const next = trackSamples[(i + 1) % count];
+    const next = trackSamples[(i + 1) % len];
+    const prev = trackSamples[(i - 1 + len) % len];
 
     if (i > 0) {
-      totalTrackLength += Math.hypot(curr.x - prev.x, curr.y - prev.y);
+      accumDist += Math.hypot(curr.x - prev.x, curr.y - prev.y);
     }
-    curr.dist = totalTrackLength;
+    curr.dist = accumDist;
 
-    const tx = next.x - prev.x;
-    const ty = next.y - prev.y;
-    const len = Math.hypot(tx, ty) || 1;
-    curr.tx = tx / len;
-    curr.ty = ty / len;
-    curr.nx = -curr.ty; // Right-hand normal
-    curr.ny = curr.tx;
-    curr.angle = Math.atan2(curr.ty, curr.tx);
-
-    // Measure corner sharpness for red/white curb placement
-    const a1 = Math.atan2(curr.y - prev.y, curr.x - prev.x);
-    const a2 = Math.atan2(next.y - curr.y, next.x - curr.x);
-    let da = a2 - a1;
-    while (da > Math.PI) da -= Math.PI * 2;
-    while (da < -Math.PI) da += Math.PI * 2;
-    curr.curvature = da;
+    const dx = next.x - prev.x;
+    const dy = next.y - prev.y;
+    const mag = Math.hypot(dx, dy) || 1;
+    curr.angle = Math.atan2(dy, dx);
+    curr.nx = -dy / mag; // Left normal
+    curr.ny = dx / mag;
   }
 
-  totalTrackLength += Math.hypot(
-    trackSamples[0].x - trackSamples[count - 1].x,
-    trackSamples[0].y - trackSamples[count - 1].y
-  );
-
-  for (let i = 0; i < count; i++) {
-    trackSamples[i].progress = trackSamples[i].dist / totalTrackLength;
-  }
+  const last = trackSamples[len - 1];
+  const first = trackSamples[0];
+  totalTrackLength = accumDist + Math.hypot(first.x - last.x, first.y - last.y);
 }
 
-/**
- * Find closest spline point and signed lateral distance from centerline
- */
-function getTrackInfo(x, y, hintIndex = -1) {
-  const count = trackSamples.length;
+// Find closest point on track spline to (x, y)
+function getClosestTrackInfo(x, y, hintIdx = -1) {
   let bestIdx = 0;
   let bestDistSq = Infinity;
+  const len = trackSamples.length;
 
-  if (hintIndex >= 0) {
-    // Fast local window search around previous known index
-    const windowRadius = 45;
-    for (let offset = -windowRadius; offset <= windowRadius; offset++) {
-      const idx = (hintIndex + offset + count) % count;
-      const s = trackSamples[idx];
-      const dSq = (x - s.x) ** 2 + (y - s.y) ** 2;
-      if (dSq < bestDistSq) {
-        bestDistSq = dSq;
+  if (hintIdx >= 0) {
+    // Local search window around previous index for O(1) speed
+    for (let offset = -45; offset <= 45; offset++) {
+      const idx = (hintIdx + offset + len) % len;
+      const dx = x - trackSamples[idx].x;
+      const dy = y - trackSamples[idx].y;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < bestDistSq) {
+        bestDistSq = d2;
         bestIdx = idx;
       }
     }
   }
 
   // Fallback full scan if far from hint
-  if (bestDistSq > 260 * 260 || hintIndex < 0) {
-    for (let i = 0; i < count; i++) {
-      const s = trackSamples[i];
-      const dSq = (x - s.x) ** 2 + (y - s.y) ** 2;
-      if (dSq < bestDistSq) {
-        bestDistSq = dSq;
+  if (bestDistSq > 350 * 350 || hintIdx < 0) {
+    bestDistSq = Infinity;
+    for (let i = 0; i < len; i++) {
+      const dx = x - trackSamples[i].x;
+      const dy = y - trackSamples[i].y;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < bestDistSq) {
+        bestDistSq = d2;
         bestIdx = i;
       }
     }
   }
 
-  const sample = trackSamples[bestIdx];
-  const dx = x - sample.x;
-  const dy = y - sample.y;
-  const lateralOffset = dx * sample.nx + dy * sample.ny;
-  return {
-    index: bestIdx,
-    sample,
-    dist: Math.sqrt(bestDistSq),
-    lateralOffset
-  };
+  const pt = trackSamples[bestIdx];
+  const dist = Math.sqrt(bestDistSq);
+  // Signed lateral offset from centerline
+  const lateral = (x - pt.x) * pt.nx + (y - pt.y) * pt.ny;
+  return { idx: bestIdx, pt, dist, lateral, progress: bestIdx / len };
 }
 
-/**
- * Pre-render Entire Medium-Sized City & Track onto Offscreen Canvas
- */
-function bakePreloadedMap() {
-  // 1. Rich Urban Park & District Base
-  mapCtx.fillStyle = '#1e2b1d';
-  mapCtx.fillRect(0, 0, WORLD_W, WORLD_H);
+// --- MAP PRELOADING & OFFSCREEN RENDERING ---
+function generateScenery() {
+  sceneries.buildings = [];
+  sceneries.trees = [];
 
-  // Subtle turf grid / texture patches
-  mapCtx.fillStyle = '#233322';
-  for (let gx = 0; gx < WORLD_W; gx += 140) {
-    for (let gy = 0; gy < WORLD_H; gy += 140) {
-      if ((gx + gy) % 280 === 0) {
-        mapCtx.fillRect(gx, gy, 140, 140);
-      }
-    }
-  }
-
-  // Helper to trace the closed spline path
-  const traceTrackPath = () => {
-    mapCtx.beginPath();
-    mapCtx.moveTo(trackSamples[0].x, trackSamples[0].y);
-    for (let i = 1; i < trackSamples.length; i++) {
-      mapCtx.lineTo(trackSamples[i].x, trackSamples[i].y);
-    }
-    mapCtx.closePath();
-  };
-
-  mapCtx.lineJoin = 'round';
-  mapCtx.lineCap = 'round';
-
-  // 2. Outer Gravel Runoff & Concrete Retaining Barrier
-  traceTrackPath();
-  mapCtx.strokeStyle = '#363b42';
-  mapCtx.lineWidth = (BARRIER_HALF_W + 14) * 2;
-  mapCtx.stroke();
-
-  // Outer Wall Highlight
-  traceTrackPath();
-  mapCtx.strokeStyle = '#7b8794';
-  mapCtx.lineWidth = BARRIER_HALF_W * 2;
-  mapCtx.stroke();
-
-  // Inner Shoulder / Runoff
-  traceTrackPath();
-  mapCtx.strokeStyle = '#272c33';
-  mapCtx.lineWidth = (BARRIER_HALF_W - 6) * 2;
-  mapCtx.stroke();
-
-  // 3. Red & White Apex Curbs on Sharp Turns
-  for (let i = 0; i < trackSamples.length; i++) {
-    const s = trackSamples[i];
-    if (Math.abs(s.curvature) > 0.016) {
-      const side = s.curvature > 0 ? 1 : -1; // Inside apex
-      const curbDist = ROAD_HALF_W + 5;
-      const cx = s.x + s.nx * side * curbDist;
-      const cy = s.y + s.ny * side * curbDist;
-
-      mapCtx.save();
-      mapCtx.translate(cx, cy);
-      mapCtx.rotate(s.angle);
-      mapCtx.fillStyle = (Math.floor(i / 2) % 2 === 0) ? '#e63946' : '#f1faee';
-      mapCtx.fillRect(-7, -5, 14, 10);
-      mapCtx.restore();
-    }
-  }
-
-  // 4. Main Asphalt Surface
-  traceTrackPath();
-  mapCtx.strokeStyle = '#2c3036';
-  mapCtx.lineWidth = ROAD_HALF_W * 2;
-  mapCtx.stroke();
-
-  // Subtle Darker Racing Groove in Center
-  traceTrackPath();
-  mapCtx.strokeStyle = '#25292e';
-  mapCtx.lineWidth = ROAD_HALF_W * 1.15;
-  mapCtx.stroke();
-
-  // 5. Crisp White Edge Lines
-  for (const side of [-1, 1]) {
-    mapCtx.beginPath();
-    for (let i = 0; i < trackSamples.length; i++) {
-      const s = trackSamples[i];
-      const px = s.x + s.nx * side * (ROAD_HALF_W - 6);
-      const py = s.y + s.ny * side * (ROAD_HALF_W - 6);
-      if (i === 0) mapCtx.moveTo(px, py);
-      else mapCtx.lineTo(px, py);
-    }
-    mapCtx.closePath();
-    mapCtx.strokeStyle = 'rgba(255, 255, 255, 0.72)';
-    mapCtx.lineWidth = 3;
-    mapCtx.stroke();
-  }
-
-  // 6. Center Dashed Street Divider
-  traceTrackPath();
-  mapCtx.strokeStyle = 'rgba(255, 196, 0, 0.45)';
-  mapCtx.lineWidth = 3;
-  mapCtx.setLineDash([24, 28]);
-  mapCtx.stroke();
-  mapCtx.setLineDash([]);
-
-  // 7. Start / Finish Line Checkered Strip & Overhead Gantry Shadow
-  const startSample = trackSamples[45];
-  mapCtx.save();
-  mapCtx.translate(startSample.x, startSample.y);
-  mapCtx.rotate(startSample.angle);
-
-  const rows = 3;
-  const cols = 14;
-  const cellW = 7;
-  const cellH = (ROAD_HALF_W * 2 - 12) / cols;
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      mapCtx.fillStyle = (r + c) % 2 === 0 ? '#ffffff' : '#111317';
-      mapCtx.fillRect(-10 + r * cellW, -ROAD_HALF_W + 6 + c * cellH, cellW, cellH);
-    }
-  }
-
-  // Starting Grid Boxes behind Start Line
-  mapCtx.strokeStyle = 'rgba(255, 255, 255, 0.6)';
-  mapCtx.lineWidth = 2.5;
-  mapCtx.strokeRect(-75, -48, 42, 26);
-  mapCtx.strokeRect(-115, 22, 42, 26);
-
-  // Overhead Gantry Truss Pillars
-  mapCtx.fillStyle = '#14171c';
-  mapCtx.fillRect(-8, -ROAD_HALF_W - 22, 16, 16);
-  mapCtx.fillRect(-8, ROAD_HALF_W + 6, 16, 16);
-  mapCtx.fillStyle = 'rgba(10, 12, 16, 0.45)';
-  mapCtx.fillRect(-5, -ROAD_HALF_W - 14, 10, (ROAD_HALF_W + 14) * 2);
-  mapCtx.restore();
-
-  // 8. Decorative City Buildings & Trees Outside Track Corridor
-  bakeScenery();
-}
-
-function bakeScenery() {
-  // Deterministic pseudo-random generator for clean city layout
-  let seed = 4219;
+  // Deterministic pseudo-random generator so map is consistent
+  let seed = 421337;
   const rand = () => {
-    seed = (seed * 16807) % 2147483647;
-    return (seed - 1) / 2147483646;
+    seed = (seed * 1664525 + 1013904223) % 4294967296;
+    return seed / 4294967296;
   };
 
-  // Place Urban Buildings in safe zones away from asphalt
-  for (let i = 0; i < 85; i++) {
-    const bw = 95 + rand() * 130;
-    const bh = 95 + rand() * 130;
-    const bx = 90 + rand() * (WORLD_W - 180 - bw);
-    const by = 90 + rand() * (WORLD_H - 180 - bh);
+  // Place urban buildings clear of the road
+  const buildingPalette = ['#1d2430', '#252d3a', '#2c3545', '#1a202c', '#313a49'];
+  for (let i = 0; i < 130; i++) {
+    const w = 90 + rand() * 140;
+    const h = 90 + rand() * 140;
+    const x = 80 + rand() * (WORLD_W - 160 - w);
+    const y = 80 + rand() * (WORLD_H - 160 - h);
 
-    // Check distance from center and all 4 corners of building to track
-    const checkPoints = [
-      { x: bx + bw / 2, y: by + bh / 2 },
-      { x: bx, y: by },
-      { x: bx + bw, y: by },
-      { x: bx, y: by + bh },
-      { x: bx + bw, y: by + bh }
-    ];
-
-    let tooClose = false;
-    for (const pt of checkPoints) {
-      if (getTrackInfo(pt.x, pt.y).dist < BARRIER_HALF_W + 48) {
-        tooClose = true;
+    // Check clearance against track samples
+    const cx = x + w / 2;
+    const cy = y + h / 2;
+    const radius = Math.hypot(w, h) / 2 + WALL_HALF_WIDTH + 30;
+    let clear = true;
+    for (let s = 0; s < trackSamples.length; s += 3) {
+      if (Math.hypot(cx - trackSamples[s].x, cy - trackSamples[s].y) < radius) {
+        clear = false;
         break;
       }
     }
-    if (tooClose) continue;
 
-    // Building Drop Shadow
-    mapCtx.fillStyle = 'rgba(0, 0, 0, 0.42)';
-    mapCtx.fillRect(bx + 14, by + 16, bw, bh);
-
-    // Roof Base
-    const tones = ['#262d37', '#2f3744', '#222831', '#353e4b'];
-    mapCtx.fillStyle = tones[Math.floor(rand() * tones.length)];
-    mapCtx.fillRect(bx, by, bw, bh);
-
-    // Roof Parapet Border
-    mapCtx.strokeStyle = '#475261';
-    mapCtx.lineWidth = 3;
-    mapCtx.strokeRect(bx + 2, by + 2, bw - 4, bh - 4);
-
-    // Rooftop HVAC / Skylight Detail
-    mapCtx.fillStyle = '#1b2028';
-    mapCtx.fillRect(bx + 16, by + 16, bw * 0.32, bh * 0.28);
-    if (rand() > 0.4) {
-      mapCtx.fillStyle = 'rgba(255, 166, 0, 0.25)';
-      mapCtx.fillRect(bx + bw - 26, by + 14, 12, 12);
+    if (clear) {
+      sceneries.buildings.push({
+        x, y, w, h,
+        color: buildingPalette[Math.floor(rand() * buildingPalette.length)],
+        roofAccent: rand() > 0.5,
+        heightOffset: 10 + rand() * 14
+      });
     }
   }
 
-  // Place Park Trees & Foliage Clusters
-  for (let i = 0; i < 160; i++) {
-    const tx = 50 + rand() * (WORLD_W - 100);
-    const ty = 50 + rand() * (WORLD_H - 100);
-    const radius = 16 + rand() * 18;
-
-    if (getTrackInfo(tx, ty).dist < BARRIER_HALF_W + radius + 16) continue;
-
-    // Tree shadow
-    mapCtx.fillStyle = 'rgba(0, 0, 0, 0.35)';
-    mapCtx.beginPath();
-    mapCtx.arc(tx + 6, ty + 8, radius, 0, Math.PI * 2);
-    mapCtx.fill();
-
-    // Canopy
-    mapCtx.fillStyle = rand() > 0.5 ? '#2d4c2b' : '#365933';
-    mapCtx.beginPath();
-    mapCtx.arc(tx, ty, radius, 0, Math.PI * 2);
-    mapCtx.fill();
-
-    mapCtx.fillStyle = '#436b3f';
-    mapCtx.beginPath();
-    mapCtx.arc(tx - radius * 0.25, ty - radius * 0.25, radius * 0.55, 0, Math.PI * 2);
-    mapCtx.fill();
+  // Place roadside trees & foliage clusters
+  for (let i = 0; i < 260; i++) {
+    const x = 50 + rand() * (WORLD_W - 100);
+    const y = 50 + rand() * (WORLD_H - 100);
+    const r = 14 + rand() * 16;
+    let clear = true;
+    for (let s = 0; s < trackSamples.length; s += 2) {
+      if (Math.hypot(x - trackSamples[s].x, y - trackSamples[s].y) < WALL_HALF_WIDTH + r + 14) {
+        clear = false;
+        break;
+      }
+    }
+    if (clear) {
+      sceneries.trees.push({
+        x, y, r,
+        shade: rand() > 0.5 ? '#1f4d2b' : '#265c34'
+      });
+    }
   }
 }
 
-/**
- * Reset Race & Place Cars on Starting Grid
- */
-function resetRace() {
-  // Clear old skid marks
-  skidCtx.clearRect(0, 0, WORLD_W, WORLD_H);
-  particles = [];
-  document.getElementById('rematch-btn').style.display = 'none';
+function bakeStaticMap() {
+  // 1. Base Turf & Urban Ground Texture
+  mapCtx.fillStyle = '#1b3824';
+  mapCtx.fillRect(0, 0, WORLD_W, WORLD_H);
 
-  // Start line is at sample index 45. Place cars slightly behind it (index 34 and 37)
-  // In 1v1 MP: Host takes Left Grid Slot (34, -34), Guest takes Right Grid Slot (37, +34)
-  const isGuest = (gameMode === 'mp' && mpRole === 'guest');
-  const myStartIdx = isGuest ? 37 : 34;
-  const oppStartIdx = isGuest ? 34 : 37;
-  const myLaneOffset = isGuest ? 34 : -34;
-  const oppLaneOffset = isGuest ? -34 : 34;
+  // Subtle ground grid / grass patches
+  mapCtx.fillStyle = 'rgba(255, 255, 255, 0.02)';
+  for (let x = 0; x < WORLD_W; x += 80) {
+    for (let y = 0; y < WORLD_H; y += 80) {
+      if ((x + y) % 160 === 0) mapCtx.fillRect(x, y, 80, 80);
+    }
+  }
 
-  const pSample = trackSamples[myStartIdx];
-  const aSample = trackSamples[oppStartIdx];
+  // 2. Outer Gravel Runoff & Concrete Barrier Base
+  mapCtx.lineJoin = 'round';
+  mapCtx.lineCap = 'round';
 
-  player = {
-    x: pSample.x + pSample.nx * myLaneOffset,
-    y: pSample.y + pSample.ny * myLaneOffset,
+  const traceCenterline = () => {
+    mapCtx.beginPath();
+    trackSamples.forEach((p, i) => {
+      if (i === 0) mapCtx.moveTo(p.x, p.y);
+      else mapCtx.lineTo(p.x, p.y);
+    });
+    mapCtx.closePath();
+  };
+
+  // Outer barrier wall shadow & concrete wall
+  traceCenterline();
+  mapCtx.strokeStyle = '#12151a';
+  mapCtx.lineWidth = (WALL_HALF_WIDTH + 10) * 2;
+  mapCtx.stroke();
+
+  traceCenterline();
+  mapCtx.strokeStyle = '#6c7582';
+  mapCtx.lineWidth = WALL_HALF_WIDTH * 2;
+  mapCtx.stroke();
+
+  // Gravel shoulder
+  traceCenterline();
+  mapCtx.strokeStyle = '#363b42';
+  mapCtx.lineWidth = (WALL_HALF_WIDTH - 7) * 2;
+  mapCtx.stroke();
+
+  // 3. Red & White Apex Curbs
+  const len = trackSamples.length;
+  for (let i = 0; i < len; i++) {
+    const p1 = trackSamples[i];
+    const p2 = trackSamples[(i + 1) % len];
+    const isRed = Math.floor(i / 4) % 2 === 0;
+    mapCtx.strokeStyle = isRed ? '#d92b2b' : '#e6e8eb';
+    mapCtx.lineWidth = (ROAD_HALF_WIDTH + 9) * 2;
+    mapCtx.beginPath();
+    mapCtx.moveTo(p1.x, p1.y);
+    mapCtx.lineTo(p2.x, p2.y);
+    mapCtx.stroke();
+  }
+
+  // 4. Main Dark Asphalt Roadway
+  traceCenterline();
+  mapCtx.strokeStyle = '#252930';
+  mapCtx.lineWidth = ROAD_HALF_WIDTH * 2;
+  mapCtx.stroke();
+
+  // Subtle inner racing groove
+  traceCenterline();
+  mapCtx.strokeStyle = '#20242b';
+  mapCtx.lineWidth = ROAD_HALF_WIDTH * 1.35;
+  mapCtx.stroke();
+
+  // 5. Road Edge Lines & Center Dashed Divider
+  traceCenterline();
+  mapCtx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
+  mapCtx.lineWidth = ROAD_HALF_WIDTH * 2 - 6;
+  mapCtx.stroke();
+
+  traceCenterline();
+  mapCtx.strokeStyle = '#252930';
+  mapCtx.lineWidth = ROAD_HALF_WIDTH * 2 - 12;
+  mapCtx.stroke();
+
+  // Center yellow/white street dashes
+  traceCenterline();
+  mapCtx.save();
+  mapCtx.strokeStyle = 'rgba(255, 196, 0, 0.45)';
+  mapCtx.lineWidth = 4;
+  mapCtx.setLineDash([28, 34]);
+  mapCtx.stroke();
+  mapCtx.restore();
+
+  // 6. Start / Finish Checkered Line & Overhead Gantry Shadow
+  const startPt = trackSamples[45]; // On main straight
+  mapCtx.save();
+  mapCtx.translate(startPt.x, startPt.y);
+  mapCtx.rotate(startPt.angle);
+
+  const rows = 3;
+  const cols = 14;
+  const sqW = 8;
+  const sqH = (ROAD_HALF_WIDTH * 2) / cols;
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      mapCtx.fillStyle = (r + c) % 2 === 0 ? '#ffffff' : '#111317';
+      mapCtx.fillRect(-rows * sqW / 2 + r * sqW, -ROAD_HALF_WIDTH + c * sqH, sqW, sqH);
+    }
+  }
+
+  // Gantry pillars
+  mapCtx.fillStyle = '#ff6b00';
+  mapCtx.fillRect(-10, -ROAD_HALF_WIDTH - 16, 20, 14);
+  mapCtx.fillRect(-10, ROAD_HALF_WIDTH + 2, 20, 14);
+  mapCtx.restore();
+
+  // 7. Urban Buildings with 2.5D Roof Depth
+  sceneries.buildings.forEach(b => {
+    // Drop shadow
+    mapCtx.fillStyle = 'rgba(0, 0, 0, 0.45)';
+    mapCtx.fillRect(b.x + 14, b.y + 16, b.w, b.h);
+
+    // Building base
+    mapCtx.fillStyle = '#12161f';
+    mapCtx.fillRect(b.x, b.y, b.w, b.h);
+
+    // Elevated roof
+    mapCtx.fillStyle = b.color;
+    mapCtx.fillRect(b.x - 4, b.y - b.heightOffset, b.w, b.h);
+
+    // Roof border & HVAC detail
+    mapCtx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
+    mapCtx.lineWidth = 2;
+    mapCtx.strokeRect(b.x - 4, b.y - b.heightOffset, b.w, b.h);
+
+    if (b.roofAccent) {
+      mapCtx.fillStyle = 'rgba(0, 0, 0, 0.25)';
+      mapCtx.fillRect(b.x + 14, b.y - b.heightOffset + 14, b.w * 0.35, b.h * 0.35);
+    }
+  });
+
+  // 8. Trees
+  sceneries.trees.forEach(t => {
+    mapCtx.fillStyle = 'rgba(0, 0, 0, 0.35)';
+    mapCtx.beginPath();
+    mapCtx.arc(t.x + 6, t.y + 7, t.r, 0, Math.PI * 2);
+    mapCtx.fill();
+
+    mapCtx.fillStyle = t.shade;
+    mapCtx.beginPath();
+    mapCtx.arc(t.x, t.y, t.r, 0, Math.PI * 2);
+    mapCtx.fill();
+
+    mapCtx.fillStyle = 'rgba(255, 255, 255, 0.08)';
+    mapCtx.beginPath();
+    mapCtx.arc(t.x - t.r * 0.25, t.y - t.r * 0.25, t.r * 0.55, 0, Math.PI * 2);
+    mapCtx.fill();
+  });
+}
+
+// --- GAME ENTITIES & PHYSICS ---
+let player, ai;
+let particles = [];
+let gameState = 'countdown'; // 'countdown' | 'racing' | 'finished'
+let countdownTimer = 3.0;
+let raceTimer = 0;
+let winnerName = '';
+let isLoaded = false;
+
+const camera = {
+  x: 1400,
+  y: 1750,
+  zoom: 0.95,
+  shake: 0
+};
+
+function createCar(options) {
+  return {
+    name: options.name,
+    isPlayer: options.isPlayer,
+    x: options.x,
+    y: options.y,
     vx: 0,
     vy: 0,
-    angle: pSample.angle,
-    steerAngle: 0,
-    speed: 0,
+    angle: options.angle,
+    angularVel: 0,
+    color: options.color,
+    stripeColor: options.stripeColor,
     nitro: 100,
     isNitro: false,
     isDrifting: false,
     isBraking: false,
-    sampleIdx: myStartIdx,
-    lastProgress: pSample.progress,
-    totalProgress: isGuest ? -0.008 : -0.012,
+    trackIdx: options.startIdx,
+    lastProgress: options.initialProgress,
+    totalProgress: options.initialProgress,
     lap: 1,
     finished: false,
-    finishTime: 0
+    finishTime: 0,
+    aiTargetOffset: options.aiOffset || 0,
+    aiSkill: options.aiSkill || 1.0
   };
+}
 
-  ai = {
-    x: aSample.x + aSample.nx * oppLaneOffset,
-    y: aSample.y + aSample.ny * oppLaneOffset,
-    targetX: aSample.x + aSample.nx * oppLaneOffset,
-    targetY: aSample.y + aSample.ny * oppLaneOffset,
-    vx: 0,
-    vy: 0,
-    angle: aSample.angle,
-    targetAngle: aSample.angle,
-    steerAngle: 0,
-    speed: 0,
-    isNitro: false,
-    isDrifting: false,
-    isBraking: false,
-    targetLane: 24,
-    sampleIdx: oppStartIdx,
-    lastProgress: aSample.progress,
-    totalProgress: isGuest ? -0.012 : -0.008,
-    lap: 1,
-    finished: false,
-    finishTime: 0
-  };
+function resetRace(customMpData = null) {
+  skidCtx.clearRect(0, 0, WORLD_W, WORLD_H);
+  particles = [];
+  document.getElementById('rematch-btn').style.display = 'none';
+
+  const startIdx = 45;
+  const startPt = trackSamples[startIdx];
+  const gridBackIdx = (startIdx - 8 + trackSamples.length) % trackSamples.length;
+  const gridPt = trackSamples[gridBackIdx];
+
+  const myLivery = LIVERIES[selectedLiveryIdx] || LIVERIES[0];
+  const oppLivery = LIVERIES[opponentLiveryIdx] || LIVERIES[1];
+
+  // Host starts on Left Grid Slot (-32), Guest starts on Right Grid Slot (+32)
+  const isGuest = (gameMode === 'mp' && mpRole === 'guest');
+  const myLaneOffset = isGuest ? 32 : -32;
+  const oppLaneOffset = isGuest ? -32 : 32;
+
+  player = createCar({
+    name: playerName || 'YOU',
+    isPlayer: true,
+    x: gridPt.x + gridPt.nx * myLaneOffset,
+    y: gridPt.y + gridPt.ny * myLaneOffset,
+    angle: startPt.angle,
+    color: myLivery.body,
+    stripeColor: myLivery.stripe,
+    startIdx: gridBackIdx,
+    initialProgress: -0.012
+  });
+
+  ai = createCar({
+    name: gameMode === 'mp' ? (opponentName || 'FRIEND') : 'RAZOR (AI)',
+    isPlayer: false,
+    x: gridPt.x + gridPt.nx * oppLaneOffset,
+    y: gridPt.y + gridPt.ny * oppLaneOffset,
+    angle: startPt.angle,
+    color: oppLivery.body,
+    stripeColor: oppLivery.stripe,
+    startIdx: gridBackIdx,
+    initialProgress: -0.008,
+    aiOffset: 24,
+    aiSkill: 0.96
+  });
+
+  // Remote interpolation state for multiplayer opponent
+  ai.targetX = ai.x;
+  ai.targetY = ai.y;
+  ai.targetAngle = ai.angle;
 
   camera.x = player.x;
   camera.y = player.y;
-  camera.zoom = 1;
-  camera.shake = 0;
+  camera.zoom = 0.95;
 
   gameState = 'countdown';
-  countdown = 3;
+  if (gameMode === 'mp' && customMpData && customMpData.raceStartAt) {
+    countdownTimer = Math.max(0.5, (customMpData.raceStartAt - Date.now()) / 1000);
+  } else {
+    countdownTimer = 3.0;
+  }
   raceTimer = 0;
-  winner = null;
+  winnerName = '';
 }
 
-/**
- * Arcade Street-Racing Car Physics (Grip, Drift Slip, Nitrous, Barrier Slide)
- */
-function updatePlayer(dt) {
-  const throttle = keys['w'] || keys['arrowup'];
-  const brake = keys['s'] || keys['arrowdown'];
-  const left = keys['a'] || keys['arrowleft'];
-  const right = keys['d'] || keys['arrowright'];
+function spawnParticle(x, y, vx, vy, size, color, life, grow = 12) {
+  particles.push({ x, y, vx, vy, size, color, life, maxLife: life, grow });
+}
+
+function drawSkidSegment(x1, y1, x2, y2, alpha) {
+  skidCtx.strokeStyle = `rgba(12, 14, 18, ${alpha})`;
+  skidCtx.lineWidth = 5;
+  skidCtx.lineCap = 'round';
+  skidCtx.beginPath();
+  skidCtx.moveTo(x1, y1);
+  skidCtx.lineTo(x2, y2);
+  skidCtx.stroke();
+}
+
+function updatePlayerPhysics(car, dt) {
+  const up = keys['arrowup'] || keys['w'];
+  const down = keys['arrowdown'] || keys['s'];
+  const left = keys['arrowleft'] || keys['a'];
+  const right = keys['arrowright'] || keys['d'];
   const handbrake = keys[' '];
-  const nitroInput = keys['shift'] || keys['n'];
+  const boostKey = keys['shift'] || keys['n'];
 
-  // Forward and right unit vectors
-  const fx = Math.cos(player.angle);
-  const fy = Math.sin(player.angle);
-  const rx = -fy;
-  const ry = fx;
+  // Track surface & boundary check
+  const trackInfo = getClosestTrackInfo(car.x, car.y, car.trackIdx);
+  car.trackIdx = trackInfo.idx;
+  const offAsphalt = Math.abs(trackInfo.lateral) > ROAD_HALF_WIDTH + 6;
 
-  // Decompose velocity into forward & lateral components
-  let forwardSpeed = player.vx * fx + player.vy * fy;
-  let lateralSpeed = player.vx * rx + player.vy * ry;
-
-  // Nitrous Boost Logic
-  if (nitroInput && player.nitro > 4 && throttle && !brake) {
-    player.isNitro = true;
-    player.nitro = Math.max(0, player.nitro - 28 * dt);
+  // Nitrous logic
+  if (boostKey && car.nitro > 2 && up) {
+    car.isNitro = true;
+    car.nitro = Math.max(0, car.nitro - 28 * dt);
   } else {
-    player.isNitro = false;
-    // Slowly regenerate nitro, faster while drifting!
-    const regenRate = player.isDrifting ? 14 : 4.5;
-    player.nitro = Math.min(100, player.nitro + regenRate * dt);
+    car.isNitro = false;
+    // Recharge nitro passively + bonus for drifting
+    const rechargeRate = car.isDrifting ? 16 : 6.5;
+    car.nitro = Math.min(100, car.nitro + rechargeRate * dt);
   }
 
-  // Track surface check
-  const trackInfo = getTrackInfo(player.x, player.y, player.sampleIdx);
-  player.sampleIdx = trackInfo.index;
-  const onShoulder = Math.abs(trackInfo.lateralOffset) > ROAD_HALF_W;
+  // Decompose velocity into forward and lateral components
+  const cos = Math.cos(car.angle);
+  const sin = Math.sin(car.angle);
+  let forwardSpeed = car.vx * cos + car.vy * sin;
+  let lateralSpeed = -car.vx * sin + car.vy * cos;
 
-  const baseMaxSpeed = onShoulder ? 330 : 495;
-  const maxSpeed = player.isNitro ? baseMaxSpeed * 1.24 : baseMaxSpeed;
-  const accelForce = player.isNitro ? 680 : 440;
+  // Engine acceleration & braking
+  const maxForwardSpeed = (offAsphalt ? 420 : 690) * (car.isNitro ? 1.28 : 1.0);
+  const accelForce = (offAsphalt ? 480 : 760) * (car.isNitro ? 1.45 : 1.0);
 
-  // Acceleration & Braking
-  player.isBraking = false;
-  if (throttle) {
+  car.isBraking = false;
+  if (up) {
     forwardSpeed += accelForce * dt;
   }
-  if (brake) {
-    if (forwardSpeed > 15) {
-      forwardSpeed -= 640 * dt;
-      player.isBraking = true;
+  if (down) {
+    if (forwardSpeed > 25) {
+      forwardSpeed -= 1100 * dt;
+      car.isBraking = true;
     } else {
-      forwardSpeed -= 220 * dt; // Reverse
-      player.isBraking = true;
+      forwardSpeed -= 380 * dt;
     }
   }
-  if (!throttle && !brake) {
-    forwardSpeed *= Math.pow(0.45, dt); // Smooth rolling drag
+
+  // Rolling drag
+  if (!up && !down) {
+    forwardSpeed *= Math.pow(0.45, dt);
   }
+  forwardSpeed = Math.max(-220, Math.min(maxForwardSpeed, forwardSpeed));
 
-  forwardSpeed = Math.max(-150, Math.min(maxSpeed, forwardSpeed));
-
-  // Steering & Drift Dynamics
+  // Steering & Drift Physics
   const steerInput = (right ? 1 : 0) - (left ? 1 : 0);
-  player.steerAngle += (steerInput * 0.42 - player.steerAngle) * Math.min(1, 14 * dt);
+  const speedRatio = Math.min(1, Math.abs(forwardSpeed) / 140);
+  const reverseSign = forwardSpeed >= -5 ? 1 : -1;
 
-  const speedFactor = Math.min(1, Math.abs(forwardSpeed) / 140);
-  const reverseSign = forwardSpeed >= -1 ? 1 : -1;
-  const turnRate = handbrake ? 3.55 : 2.75;
+  const isSliding = handbrake && Math.abs(forwardSpeed) > 160;
+  const turnRate = isSliding ? 3.55 : 2.65;
 
-  if (Math.abs(forwardSpeed) > 8) {
-    player.angle += steerInput * turnRate * speedFactor * reverseSign * dt;
+  if (Math.abs(forwardSpeed) > 12) {
+    car.angle += steerInput * turnRate * speedRatio * reverseSign * dt;
   }
 
-  // Lateral grip: low grip when handbrake drifting allows wide power-slides
-  const lateralGrip = handbrake ? 2.4 : 7.8;
-  lateralSpeed *= Math.exp(-lateralGrip * dt);
+  // Lateral grip: low grip during handbrake drift lets the tail swing out
+  const grip = isSliding ? 2.1 : (offAsphalt ? 5.5 : 8.5);
+  lateralSpeed *= Math.exp(-grip * dt);
 
   // Reconstruct world velocity
-  const nfx = Math.cos(player.angle);
-  const nfy = Math.sin(player.angle);
-  const nrx = -nfy;
-  const nry = nfx;
+  const newCos = Math.cos(car.angle);
+  const newSin = Math.sin(car.angle);
+  car.vx = newCos * forwardSpeed - newSin * lateralSpeed;
+  car.vy = newSin * forwardSpeed + newCos * lateralSpeed;
 
-  player.vx = nfx * forwardSpeed + nrx * lateralSpeed;
-  player.vy = nfy * forwardSpeed + nry * lateralSpeed;
-  player.speed = Math.hypot(player.vx, player.vy);
+  const prevX = car.x;
+  const prevY = car.y;
 
-  // Detect active drift for skid marks & smoke
-  player.isDrifting = (handbrake && player.speed > 160 && Math.abs(steerInput) > 0) || Math.abs(lateralSpeed) > 95;
+  car.x += car.vx * dt;
+  car.y += car.vy * dt;
 
-  // Integrate position
-  player.x += player.vx * dt;
-  player.y += player.vy * dt;
+  // Concrete Barrier Wall Collision (smooth wall slide with sparks)
+  const postInfo = getClosestTrackInfo(car.x, car.y, car.trackIdx);
+  const maxAllowedOffset = WALL_HALF_WIDTH - 16;
+  if (Math.abs(postInfo.lateral) > maxAllowedOffset) {
+    const sign = Math.sign(postInfo.lateral);
+    const excess = Math.abs(postInfo.lateral) - maxAllowedOffset;
+    car.x -= postInfo.pt.nx * sign * excess;
+    car.y -= postInfo.pt.ny * sign * excess;
 
-  // Tire Skid Marks & Smoke Particles
-  if (player.isDrifting) {
-    drawTireSkids(player, nfx, nfy, nrx, nry);
-    if (Math.random() < 0.65) {
-      spawnParticle(
-        player.x - nfx * 18 + (Math.random() - 0.5) * 12,
-        player.y - nfy * 18 + (Math.random() - 0.5) * 12,
-        (Math.random() - 0.5) * 25,
-        (Math.random() - 0.5) * 25,
-        7 + Math.random() * 6,
-        0.45,
-        'rgba(220, 225, 235, 0.35)'
-      );
-    }
-  }
-
-  // Nitrous Blue Exhaust Flames
-  if (player.isNitro) {
-    for (const side of [-6, 6]) {
-      spawnParticle(
-        player.x - nfx * 23 + nrx * side,
-        player.y - nfy * 23 + nry * side,
-        -nfx * 140 + (Math.random() - 0.5) * 30,
-        -nfy * 140 + (Math.random() - 0.5) * 30,
-        5 + Math.random() * 4,
-        0.16,
-        Math.random() < 0.6 ? '#00d9ff' : '#ffffff'
-      );
-    }
-  }
-
-  // Barrier Wall Collision & Sliding
-  resolveBarrierCollision(player, true);
-
-  // Car-to-Car Bump Collision (1v1 Multiplayer & Solo)
-  resolveCarToCarCollision();
-
-  // Lap & Progress Tracking
-  updateLapProgress(player, true);
-}
-
-/**
- * Car-to-Car Paint-Trading Collision Physics
- */
-function resolveCarToCarCollision() {
-  if (!player || !ai) return;
-  const dx = player.x - ai.x;
-  const dy = player.y - ai.y;
-  const dist = Math.hypot(dx, dy);
-  const minDist = 30; // Combined car collision radius
-
-  if (dist > 0 && dist < minDist) {
-    const nx = dx / dist;
-    const ny = dy / dist;
-    const overlap = minDist - dist;
-
-    // Separate cars
-    const pushRatio = gameMode === 'mp' ? 0.75 : 0.5;
-    player.x += nx * overlap * pushRatio;
-    player.y += ny * overlap * pushRatio;
-    if (gameMode === 'solo') {
-      ai.x -= nx * overlap * 0.5;
-      ai.y -= ny * overlap * 0.5;
-    }
-
-    // Transfer momentum impulse
-    const relVx = player.vx - ai.vx;
-    const relVy = player.vy - ai.vy;
-    const sepVel = relVx * nx + relVy * ny;
-
-    if (sepVel < 0) {
-      const impulse = -sepVel * 0.65;
-      player.vx += nx * impulse;
-      player.vy += ny * impulse;
-      if (gameMode === 'solo') {
-        ai.vx -= nx * impulse;
-        ai.vy -= ny * impulse;
-      }
-
-      camera.shake = Math.min(9, impulse * 0.04);
-
-      // Collision sparks between cars
-      const midX = (player.x + ai.x) / 2;
-      const midY = (player.y + ai.y) / 2;
-      for (let i = 0; i < 6; i++) {
-        spawnParticle(
-          midX, midY,
-          (Math.random() - 0.5) * 160,
-          (Math.random() - 0.5) * 160,
-          2.6,
-          0.22,
-          '#ffae00'
-        );
-      }
-    }
-  }
-}
-
-/**
- * Keep Cars Inside Track Concrete Barriers with Wall-Sliding & Sparks
- */
-function resolveBarrierCollision(car, isPlayer) {
-  const info = getTrackInfo(car.x, car.y, car.sampleIdx);
-  car.sampleIdx = info.index;
-  const maxOffset = BARRIER_HALF_W - 14;
-
-  if (Math.abs(info.lateralOffset) > maxOffset) {
-    const sign = Math.sign(info.lateralOffset);
-    const excess = Math.abs(info.lateralOffset) - maxOffset;
-
-    // Push car back inside barrier
-    car.x -= info.sample.nx * sign * excess;
-    car.y -= info.sample.ny * sign * excess;
-
-    // Dampen normal velocity into wall so car scrapes smoothly
-    const vn = car.vx * info.sample.nx + car.vy * info.sample.ny;
+    // Dampen velocity pushing into wall
+    const vn = car.vx * postInfo.pt.nx + car.vy * postInfo.pt.ny;
     if (vn * sign > 0) {
-      car.vx -= info.sample.nx * vn * 1.15;
-      car.vy -= info.sample.ny * vn * 1.15;
-      car.vx *= 0.92;
-      car.vy *= 0.92;
+      car.vx -= postInfo.pt.nx * vn * 0.85;
+      car.vy -= postInfo.pt.ny * vn * 0.85;
 
-      if (isPlayer && Math.abs(vn) > 65) {
-        camera.shake = Math.min(8, Math.abs(vn) * 0.03);
-        for (let i = 0; i < 4; i++) {
+      // Wall scrape sparks
+      if (Math.hypot(car.vx, car.vy) > 150) {
+        camera.shake = Math.max(camera.shake, 4);
+        for (let s = 0; s < 3; s++) {
           spawnParticle(
-            car.x + info.sample.nx * sign * 12,
-            car.y + info.sample.ny * sign * 12,
-            (Math.random() - 0.5) * 120,
-            (Math.random() - 0.5) * 120,
-            2.5,
-            0.25,
-            '#ffb703'
+            car.x + postInfo.pt.nx * sign * 14,
+            car.y + postInfo.pt.ny * sign * 14,
+            (Math.random() - 0.5) * 180,
+            (Math.random() - 0.5) * 180,
+            3, '#ffb700', 0.25, 0
           );
         }
       }
     }
   }
+
+  // Drift Tire Marks & Smoke
+  car.isDrifting = (Math.abs(lateralSpeed) > 75 || isSliding) && Math.hypot(car.vx, car.vy) > 140;
+  if (car.isDrifting) {
+    const rearOffset = -18;
+    const wheelSpread = 10;
+    const rx = car.x + newCos * rearOffset;
+    const ry = car.y + newSin * rearOffset;
+    const prx = prevX + newCos * rearOffset;
+    const pry = prevY + newSin * rearOffset;
+
+    drawSkidSegment(
+      prx - newSin * wheelSpread, pry + newCos * wheelSpread,
+      rx - newSin * wheelSpread, ry + newCos * wheelSpread,
+      0.38
+    );
+    drawSkidSegment(
+      prx + newSin * wheelSpread, pry - newCos * wheelSpread,
+      rx + newSin * wheelSpread, ry - newCos * wheelSpread,
+      0.38
+    );
+
+    if (Math.random() < 0.65) {
+      spawnParticle(
+        rx + (Math.random() - 0.5) * 16,
+        ry + (Math.random() - 0.5) * 16,
+        -car.vx * 0.1 + (Math.random() - 0.5) * 30,
+        -car.vy * 0.1 + (Math.random() - 0.5) * 30,
+        7, 'rgba(215, 220, 228, 0.32)', 0.45, 28
+      );
+    }
+  }
+
+  // Nitrous Exhaust Flame Particles
+  if (car.isNitro) {
+    camera.shake = Math.max(camera.shake, 2.5);
+    const exhaustX = car.x - newCos * 24;
+    const exhaustY = car.y - newSin * 24;
+    for (let e = -1; e <= 1; e += 2) {
+      spawnParticle(
+        exhaustX - newSin * (e * 6),
+        exhaustY + newCos * (e * 6),
+        -newCos * 220 + (Math.random() - 0.5) * 40,
+        -newSin * 220 + (Math.random() - 0.5) * 40,
+        6, Math.random() > 0.35 ? '#00e5ff' : '#ffffff', 0.16, -15
+      );
+    }
+  }
+
+  updateLapProgress(car, postInfo.progress);
 }
 
-/**
- * Update AI Rival Car (Waypoint look-ahead + corner braking) OR Interpolate MP Opponent
- */
 function updateOpponent(dt) {
   if (gameMode === 'mp') {
-    // Smooth client-side interpolation + velocity dead-reckoning for remote friend
-    ai.targetX += ai.vx * dt * 0.65;
-    ai.targetY += ai.vy * dt * 0.65;
-
+    // Smooth interpolation toward remote friend's telemetry
     const lerpRate = Math.min(1, 16 * dt);
     ai.x += (ai.targetX - ai.x) * lerpRate;
     ai.y += (ai.targetY - ai.y) * lerpRate;
@@ -1356,628 +1295,544 @@ function updateOpponent(dt) {
     while (angleDiff > Math.PI) angleDiff -= Math.PI * 2;
     while (angleDiff < -Math.PI) angleDiff += Math.PI * 2;
     ai.angle += angleDiff * lerpRate;
-    ai.steerAngle = Math.max(-0.4, Math.min(0.4, angleDiff * 2.5));
 
-    // Render opponent drift skid marks & smoke
-    const fx = Math.cos(ai.angle);
-    const fy = Math.sin(ai.angle);
-    const rx = -fy;
-    const ry = fx;
-
-    if (ai.isDrifting) {
-      drawTireSkids(ai, fx, fy, rx, ry);
-      if (Math.random() < 0.5) {
-        spawnParticle(
-          ai.x - fx * 18 + (Math.random() - 0.5) * 12,
-          ai.y - fy * 18 + (Math.random() - 0.5) * 12,
-          (Math.random() - 0.5) * 20,
-          (Math.random() - 0.5) * 20,
-          6 + Math.random() * 5,
-          0.4,
-          'rgba(220, 225, 235, 0.32)'
-        );
-      }
-    }
-
-    // Render opponent nitro flames
+    const newCos = Math.cos(ai.angle);
+    const newSin = Math.sin(ai.angle);
     if (ai.isNitro) {
-      for (const side of [-6, 6]) {
-        spawnParticle(
-          ai.x - fx * 23 + rx * side,
-          ai.y - fy * 23 + ry * side,
-          -fx * 130 + (Math.random() - 0.5) * 25,
-          -fy * 130 + (Math.random() - 0.5) * 25,
-          5 + Math.random() * 3,
-          0.15,
-          Math.random() < 0.6 ? '#00d9ff' : '#ffffff'
-        );
-      }
+      const exhaustX = ai.x - newCos * 24;
+      const exhaustY = ai.y - newSin * 24;
+      spawnParticle(
+        exhaustX, exhaustY,
+        -newCos * 200 + (Math.random() - 0.5) * 40,
+        -newSin * 200 + (Math.random() - 0.5) * 40,
+        6, '#00e5ff', 0.15, -15
+      );
     }
-
-    if (ai.finished && !winner) {
-      winner = 'RIVAL';
-      gameState = 'finished';
-      showFinishActions();
+    if (ai.isDrifting && Math.random() < 0.5) {
+      const rx = ai.x - newCos * 18;
+      const ry = ai.y - newSin * 18;
+      spawnParticle(rx, ry, (Math.random() - 0.5) * 25, (Math.random() - 0.5) * 25, 7, 'rgba(215, 220, 228, 0.28)', 0.4, 24);
     }
     return;
   }
 
-  // --- SOLO MODE AI LOGIC ---
-  const info = getTrackInfo(ai.x, ai.y, ai.sampleIdx);
-  ai.sampleIdx = info.index;
+  // Solo AI Steering & Speed Logic
+  const info = getClosestTrackInfo(ai.x, ai.y, ai.trackIdx);
+  ai.trackIdx = info.idx;
 
-  // Look ahead along the spline to anticipate turns
-  const lookAheadIdx = (ai.sampleIdx + 24) % trackSamples.length;
-  const targetSample = trackSamples[lookAheadIdx];
-  const tx = targetSample.x + targetSample.nx * ai.targetLane;
-  const ty = targetSample.y + targetSample.ny * ai.targetLane;
+  // Look ahead along the spline
+  const lookAheadIdx = (info.idx + 18) % trackSamples.length;
+  const targetPt = trackSamples[lookAheadIdx];
+  const tx = targetPt.x + targetPt.nx * ai.aiTargetOffset;
+  const ty = targetPt.y + targetPt.ny * ai.aiTargetOffset;
 
   const desiredAngle = Math.atan2(ty - ai.y, tx - ai.x);
   let angleDiff = desiredAngle - ai.angle;
   while (angleDiff > Math.PI) angleDiff -= Math.PI * 2;
   while (angleDiff < -Math.PI) angleDiff += Math.PI * 2;
 
-  ai.steerAngle = Math.max(-0.4, Math.min(0.4, angleDiff * 1.5));
-  ai.angle += angleDiff * Math.min(1, 5.2 * dt);
+  ai.angle += Math.max(-2.8 * dt, Math.min(2.8 * dt, angleDiff * 4.5 * dt));
 
-  // Slow down for sharp upcoming corners
-  const sharpness = Math.abs(angleDiff);
-  const targetSpeed = sharpness > 0.45 ? 250 : (sharpness > 0.2 ? 360 : 455);
-  ai.isBraking = ai.speed > targetSpeed + 25;
-  ai.isDrifting = sharpness > 0.42 && ai.speed > 260;
+  // Slow slightly for sharp upcoming corners
+  const turnSharpness = Math.abs(angleDiff);
+  const targetSpeed = (turnSharpness > 0.45 ? 450 : 655) * ai.aiSkill;
 
-  if (ai.speed < targetSpeed) {
-    ai.speed += 330 * dt;
-  } else {
-    ai.speed -= 420 * dt;
-  }
+  const currentSpeed = Math.hypot(ai.vx, ai.vy);
+  const newSpeed = currentSpeed + (targetSpeed - currentSpeed) * 2.5 * dt;
 
-  ai.vx = Math.cos(ai.angle) * ai.speed;
-  ai.vy = Math.sin(ai.angle) * ai.speed;
+  ai.vx = Math.cos(ai.angle) * newSpeed;
+  ai.vy = Math.sin(ai.angle) * newSpeed;
   ai.x += ai.vx * dt;
   ai.y += ai.vy * dt;
 
-  resolveBarrierCollision(ai, false);
-  updateLapProgress(ai, false);
+  updateLapProgress(ai, info.progress);
 }
 
-/**
- * Unwrapped Spline Progress & Lap Counter
- */
-function updateLapProgress(car, isPlayer) {
-  const currentProgress = trackSamples[car.sampleIdx].progress;
-  let delta = currentProgress - car.lastProgress;
+function resolveCarCollisions() {
+  if (!player || !ai) return;
+  const dx = ai.x - player.x;
+  const dy = ai.y - player.y;
+  const dist = Math.hypot(dx, dy);
+  const minDist = 34;
 
-  // Handle wrap-around across index 0
-  if (delta < -0.5) delta += 1;
-  if (delta > 0.5) delta -= 1;
+  if (dist > 0.01 && dist < minDist) {
+    const nx = dx / dist;
+    const ny = dy / dist;
+    const overlap = minDist - dist;
+
+    // Separate cars
+    player.x -= nx * overlap * 0.55;
+    player.y -= ny * overlap * 0.55;
+    if (gameMode === 'solo') {
+      ai.x += nx * overlap * 0.45;
+      ai.y += ny * overlap * 0.45;
+    }
+
+    // Exchange impulse
+    const relVx = player.vx - ai.vx;
+    const relVy = player.vy - ai.vy;
+    const impactSpeed = relVx * nx + relVy * ny;
+    if (impactSpeed > 0) {
+      player.vx -= nx * impactSpeed * 0.55;
+      player.vy -= ny * impactSpeed * 0.55;
+      if (gameMode === 'solo') {
+        ai.vx += nx * impactSpeed * 0.55;
+        ai.vy += ny * impactSpeed * 0.55;
+      }
+      camera.shake = Math.max(camera.shake, 4.5);
+      for (let s = 0; s < 5; s++) {
+        spawnParticle(
+          (player.x + ai.x) * 0.5,
+          (player.y + ai.y) * 0.5,
+          (Math.random() - 0.5) * 200,
+          (Math.random() - 0.5) * 200,
+          3.5, '#ffb700', 0.25, 0
+        );
+      }
+    }
+  }
+}
+
+function updateLapProgress(car, rawProgress) {
+  // Handle wrap-around at 0.0 / 1.0 boundary cleanly
+  let delta = rawProgress - car.lastProgress;
+  if (delta < -0.5) delta += 1.0;
+  if (delta > 0.5) delta -= 1.0;
 
   car.totalProgress += delta;
-  car.lastProgress = currentProgress;
+  car.lastProgress = rawProgress;
 
-  const completedLaps = Math.floor(car.totalProgress + 0.001);
-  car.lap = Math.max(1, Math.min(TOTAL_LAPS, completedLaps + 1));
+  // Start line is at sample 45 (~0.0625 of spline)
+  const startOffset = 45 / trackSamples.length;
+  const adjustedProgress = car.totalProgress - startOffset;
+  car.lap = Math.max(1, Math.floor(adjustedProgress) + 1);
 
-  if (completedLaps >= TOTAL_LAPS && !car.finished) {
+  if (!car.finished && adjustedProgress >= TOTAL_LAPS) {
     car.finished = true;
     car.finishTime = raceTimer;
-    if (gameMode === 'mp') {
-      pushPlayerStateToFirestore(true);
-    }
-    if (!winner) {
-      winner = isPlayer ? 'PLAYER' : 'RIVAL';
+    if (gameState === 'racing') {
       gameState = 'finished';
-      showFinishActions();
+      winnerName = car.name;
+      if (gameMode === 'solo' || mpRole === 'host') {
+        document.getElementById('rematch-btn').style.display = 'block';
+      }
     }
   }
 }
 
-function showFinishActions() {
-  const btn = document.getElementById('rematch-btn');
-  if (gameMode === 'solo') {
-    btn.textContent = 'RACE AGAIN';
-    btn.style.display = 'block';
-  } else if (mpRole === 'host') {
-    btn.textContent = 'START 1V1 REMATCH';
-    btn.style.display = 'block';
-  } else {
-    btn.textContent = 'WAITING FOR HOST REMATCH...';
-    btn.style.display = 'block';
-  }
-}
-
-/**
- * Persistent Tire Marks on Offscreen Skid Layer
- */
-function drawTireSkids(car, fx, fy, rx, ry) {
-  skidCtx.fillStyle = 'rgba(15, 17, 20, 0.38)';
-  for (const side of [-9, 9]) {
-    const wx = car.x - fx * 14 + rx * side;
-    const wy = car.y - fy * 14 + ry * side;
-    skidCtx.beginPath();
-    skidCtx.arc(wx, wy, 2.8, 0, Math.PI * 2);
-    skidCtx.fill();
-  }
-}
-
-function spawnParticle(x, y, vx, vy, size, life, color) {
-  particles.push({ x, y, vx, vy, size, life, maxLife: life, color });
-}
-
-function updateEffectsAndCamera(dt) {
-  // Update Particles
-  for (let i = particles.length - 1; i >= 0; i--) {
-    const p = particles[i];
-    p.x += p.vx * dt;
-    p.y += p.vy * dt;
-    p.life -= dt;
-    p.size += 8 * dt;
-    if (p.life <= 0) particles.splice(i, 1);
-  }
-
-  // Smooth Look-Ahead Camera with Dynamic Speed Zoom
-  const lookAheadX = player.x + player.vx * 0.24;
-  const lookAheadY = player.y + player.vy * 0.24;
-  camera.x += (lookAheadX - camera.x) * Math.min(1, 7.5 * dt);
-  camera.y += (lookAheadY - camera.y) * Math.min(1, 7.5 * dt);
-
-  const baseZoom = Math.min(viewW / 1080, viewH / 760);
-  const clampedBase = Math.max(0.68, Math.min(1.12, baseZoom));
-  const speedZoomOut = (player.speed / 600) * 0.14;
-  const targetZoom = clampedBase - speedZoomOut;
-  camera.zoom += (targetZoom - camera.zoom) * Math.min(1, 4 * dt);
-
-  camera.shake *= Math.pow(0.05, dt);
-}
-
-/**
- * Render Detailed Top-Down Sports Car
- */
-function drawSportsCar(car, primaryColor, stripeColor, accentColor, labelText = '') {
+// --- RENDERING ---
+function drawCar(car) {
   ctx.save();
   ctx.translate(car.x, car.y);
   ctx.rotate(car.angle);
 
-  const L = 44; // Length
-  const W = 22; // Width
-
-  // Headlight Cones
-  const grad = ctx.createLinearGradient(L * 0.4, 0, L * 3.2, 0);
-  grad.addColorStop(0, 'rgba(255, 250, 220, 0.28)');
-  grad.addColorStop(1, 'rgba(255, 250, 220, 0)');
+  // Headlight cones
+  const grad = ctx.createLinearGradient(16, 0, 145, 0);
+  grad.addColorStop(0, 'rgba(220, 240, 255, 0.35)');
+  grad.addColorStop(1, 'rgba(220, 240, 255, 0)');
   ctx.fillStyle = grad;
   ctx.beginPath();
-  ctx.moveTo(L * 0.45, -W * 0.35);
-  ctx.lineTo(L * 3.2, -W * 1.6);
-  ctx.lineTo(L * 3.2, W * 1.6);
-  ctx.lineTo(L * 0.45, W * 0.35);
+  ctx.moveTo(16, -9);
+  ctx.lineTo(145, -42);
+  ctx.lineTo(145, 42);
+  ctx.lineTo(16, 9);
   ctx.closePath();
   ctx.fill();
 
-  // Drop Shadow
-  ctx.fillStyle = 'rgba(0, 0, 0, 0.48)';
+  // Drop shadow
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
   ctx.beginPath();
-  ctx.roundRect(-L / 2 + 4, -W / 2 + 5, L, W, 6);
+  ctx.roundRect(-22, -11, 48, 26, 6);
   ctx.fill();
 
-  // Front & Rear Tires
-  ctx.fillStyle = '#111317';
-  // Rear wheels
-  ctx.fillRect(-L * 0.34, -W / 2 - 2.5, 10, 3.5);
-  ctx.fillRect(-L * 0.34, W / 2 - 1, 10, 3.5);
-  // Front steerable wheels
-  for (const side of [-1, 1]) {
-    ctx.save();
-    ctx.translate(L * 0.28, side * (W / 2 + 0.5));
-    ctx.rotate(car.steerAngle);
-    ctx.fillRect(-5, -1.8, 10, 3.6);
-    ctx.restore();
-  }
+  // Tires
+  ctx.fillStyle = '#111';
+  ctx.fillRect(-18, -14, 10, 4);
+  ctx.fillRect(-18, 10, 10, 4);
+  ctx.fillRect(10, -14, 10, 4);
+  ctx.fillRect(10, 10, 10, 4);
 
   // Main Chassis Body
-  ctx.fillStyle = primaryColor;
+  ctx.fillStyle = car.color;
   ctx.beginPath();
-  ctx.roundRect(-L / 2, -W / 2, L, W, 6);
+  ctx.roundRect(-24, -12, 48, 24, 6);
   ctx.fill();
 
-  // NFS Most Wanted Center Racing Stripe
-  ctx.fillStyle = stripeColor;
-  ctx.fillRect(-L / 2 + 2, -3.5, L - 4, 7);
-
-  // Hood Vents & Side Trim
-  ctx.fillStyle = accentColor;
-  ctx.fillRect(4, -W / 2 + 2, 12, 2);
-  ctx.fillRect(4, W / 2 - 4, 12, 2);
-
-  // Windshield & Rear Window
-  ctx.fillStyle = '#131820';
+  // NFS Racing Vinyl / Stripe
+  ctx.fillStyle = car.stripeColor;
   ctx.beginPath();
-  ctx.moveTo(10, -W / 2 + 3);
-  ctx.lineTo(15, -W / 2 + 4.5);
-  ctx.lineTo(15, W / 2 - 4.5);
-  ctx.lineTo(10, W / 2 - 3);
+  ctx.moveTo(-22, -11);
+  ctx.lineTo(6, -11);
+  ctx.lineTo(16, 0);
+  ctx.lineTo(6, 11);
+  ctx.lineTo(-22, 11);
   ctx.closePath();
   ctx.fill();
 
+  // Roof & Windshield
+  ctx.fillStyle = '#0f172a';
   ctx.beginPath();
-  ctx.moveTo(-14, -W / 2 + 4);
-  ctx.lineTo(-8, -W / 2 + 3.5);
-  ctx.lineTo(-8, W / 2 - 3.5);
-  ctx.lineTo(-14, W / 2 - 4);
-  ctx.closePath();
+  ctx.roundRect(-10, -9, 22, 18, 4);
   ctx.fill();
 
-  // Carbon Rear Spoiler Wing
-  ctx.fillStyle = '#0f1115';
-  ctx.fillRect(-L / 2 - 2, -W / 2 - 1, 4.5, W + 2);
+  // Roof top panel
+  ctx.fillStyle = car.color;
+  ctx.beginPath();
+  ctx.roundRect(-8, -7, 12, 14, 2);
+  ctx.fill();
+
+  // Carbon Rear Spoiler
+  ctx.fillStyle = '#090b0e';
+  ctx.fillRect(-25, -13, 5, 26);
 
   // Headlights
-  ctx.fillStyle = '#fff9d6';
-  ctx.fillRect(L / 2 - 3, -W / 2 + 2, 3, 4.5);
-  ctx.fillRect(L / 2 - 3, W / 2 - 6.5, 3, 4.5);
+  ctx.fillStyle = '#e0f2fe';
+  ctx.fillRect(21, -10, 3, 5);
+  ctx.fillRect(21, 5, 3, 5);
 
-  // Glowing LED Taillights / Brake Lights
-  ctx.fillStyle = car.isBraking ? '#ff1e1e' : '#991111';
+  // Tail / Brake Lights
+  ctx.fillStyle = car.isBraking ? '#ff1e1e' : '#991b1b';
+  ctx.fillRect(-24, -10, 2, 6);
+  ctx.fillRect(-24, 4, 2, 6);
+
   if (car.isBraking) {
-    ctx.shadowColor = '#ff1e1e';
+    ctx.shadowColor = '#ff0000';
     ctx.shadowBlur = 12;
+    ctx.fillRect(-25, -10, 3, 6);
+    ctx.fillRect(-25, 4, 3, 6);
+    ctx.shadowBlur = 0;
   }
-  ctx.fillRect(-L / 2, -W / 2 + 2, 2.5, 5);
-  ctx.fillRect(-L / 2, W / 2 - 7, 2.5, 5);
-  ctx.shadowBlur = 0;
 
   ctx.restore();
 
-  // Floating Driver Nametag above Opponent Car
-  if (labelText) {
+  // Floating Nameplate above opponent car in 1v1 Multiplayer
+  if (!car.isPlayer && gameMode === 'mp') {
     ctx.save();
     ctx.font = '700 13px Orbitron, sans-serif';
-    const textW = ctx.measureText(labelText).width;
-    const tagX = car.x - (textW + 14) / 2;
-    const tagY = car.y - 34;
-
+    ctx.textAlign = 'center';
+    const label = car.name || 'FRIEND';
+    const tw = ctx.measureText(label).width + 14;
     ctx.fillStyle = 'rgba(10, 14, 20, 0.78)';
-    ctx.strokeStyle = 'rgba(255, 157, 0, 0.65)';
-    ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.roundRect(tagX, tagY, textW + 14, 20, 6);
+    ctx.roundRect(car.x - tw / 2, car.y - 36, tw, 20, 6);
     ctx.fill();
-    ctx.stroke();
-
-    ctx.fillStyle = '#ffffff';
-    ctx.textAlign = 'center';
-    ctx.fillText(labelText, car.x, tagY + 14);
-    ctx.restore();
-  }
-}
-
-/**
- * Draw NFS-Style HUD: Position, Lap, Timer, Minimap, Speedometer & Nitro Gauge
- */
-function drawHUD() {
-  if (!player || !ai) return;
-
-  // --- TOP LEFT: Position, Lap & Race Time ---
-  const playerAhead = player.totalProgress >= ai.totalProgress;
-  const posStr = playerAhead ? '1ST' : '2ND';
-
-  ctx.save();
-  ctx.fillStyle = 'rgba(12, 16, 22, 0.82)';
-  ctx.strokeStyle = 'rgba(255, 157, 0, 0.5)';
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  ctx.roundRect(18, 18, 235, 96, 12);
-  ctx.fill();
-  ctx.stroke();
-
-  // Position Badge
-  ctx.fillStyle = playerAhead ? '#ff9d00' : '#9aa5b1';
-  ctx.font = '900 32px Orbitron, sans-serif';
-  ctx.fillText(posStr, 32, 62);
-
-  ctx.fillStyle = '#9aa5b1';
-  ctx.font = '600 13px Rajdhani, sans-serif';
-  ctx.fillText('POS / 2', 34, 82);
-
-  // Divider
-  ctx.fillStyle = 'rgba(255,255,255,0.15)';
-  ctx.fillRect(118, 28, 1.5, 74);
-
-  // Lap Counter
-  ctx.fillStyle = '#ffffff';
-  ctx.font = '700 22px Orbitron, sans-serif';
-  ctx.fillText(`LAP ${player.lap}/${TOTAL_LAPS}`, 132, 56);
-
-  // Timer
-  ctx.font = '600 15px Orbitron, sans-serif';
-  ctx.fillStyle = '#ffb84d';
-  ctx.fillText(`${raceTimer.toFixed(2)}s`, 132, 95);
-
-  // 1v1 Live Connection Badge
-  if (gameMode === 'mp') {
-    ctx.fillStyle = 'rgba(0, 217, 255, 0.16)';
-    ctx.strokeStyle = 'rgba(0, 217, 255, 0.5)';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.roundRect(18, 122, 235, 26, 8);
-    ctx.fill();
-    ctx.stroke();
-
-    ctx.fillStyle = '#4de1ff';
-    ctx.font = '700 11px Orbitron, sans-serif';
-    ctx.fillText(`1V1 LIVE • ROOM ${roomCode} • ${networkPingMs}MS`, 28, 139);
-  }
-  ctx.restore();
-
-  // --- TOP RIGHT: Live Track Minimap ---
-  const mmW = 175;
-  const mmH = 132;
-  const mmX = viewW - mmW - 18;
-  const mmY = 18;
-  const scaleX = (mmW - 24) / WORLD_W;
-  const scaleY = (mmH - 24) / WORLD_H;
-
-  ctx.save();
-  ctx.fillStyle = 'rgba(12, 16, 22, 0.82)';
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.2)';
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  ctx.roundRect(mmX, mmY, mmW, mmH, 12);
-  ctx.fill();
-  ctx.stroke();
-
-  // Minimap Track Loop
-  ctx.beginPath();
-  for (let i = 0; i < trackSamples.length; i += 3) {
-    const s = trackSamples[i];
-    const sx = mmX + 12 + s.x * scaleX;
-    const sy = mmY + 12 + s.y * scaleY;
-    if (i === 0) ctx.moveTo(sx, sy);
-    else ctx.lineTo(sx, sy);
-  }
-  ctx.closePath();
-  ctx.strokeStyle = '#6c757d';
-  ctx.lineWidth = 5;
-  ctx.stroke();
-
-  // AI / Opponent Dot
-  ctx.fillStyle = '#ff4d4d';
-  ctx.beginPath();
-  ctx.arc(mmX + 12 + ai.x * scaleX, mmY + 12 + ai.y * scaleY, 4.5, 0, Math.PI * 2);
-  ctx.fill();
-
-  // Player Dot
-  ctx.fillStyle = '#00d9ff';
-  ctx.beginPath();
-  ctx.arc(mmX + 12 + player.x * scaleX, mmY + 12 + player.y * scaleY, 5, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.restore();
-
-  // --- BOTTOM RIGHT: Digital Speedometer & Nitrous Bar ---
-  if (viewW > 820) {
-    const spW = 220;
-    const spH = 92;
-    const spX = viewW - spW - 18;
-    const spY = viewH - spH - 18;
-    const kmh = Math.round(player.speed * 0.48);
-    const gear = kmh < 45 ? 1 : kmh < 90 ? 2 : kmh < 135 ? 3 : kmh < 185 ? 4 : 5;
-
-    ctx.save();
-    ctx.fillStyle = 'rgba(12, 16, 22, 0.85)';
-    ctx.strokeStyle = player.isNitro ? '#00d9ff' : 'rgba(255, 157, 0, 0.5)';
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.roundRect(spX, spY, spW, spH, 12);
-    ctx.fill();
-    ctx.stroke();
-
-    // KM/H Readout
-    ctx.fillStyle = '#ffffff';
-    ctx.font = '900 34px Orbitron, sans-serif';
-    ctx.textAlign = 'right';
-    ctx.fillText(String(kmh), spX + 145, spY + 46);
-
-    ctx.fillStyle = '#9aa5b1';
-    ctx.font = '700 13px Rajdhani, sans-serif';
-    ctx.fillText('KM/H', spX + 145, spY + 62);
-
-    // Gear Indicator Circle
     ctx.strokeStyle = '#ff9d00';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.arc(spX + 182, spY + 40, 18, 0, Math.PI * 2);
+    ctx.lineWidth = 1;
     ctx.stroke();
-    ctx.fillStyle = '#ff9d00';
-    ctx.font = '900 18px Orbitron, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText(String(gear), spX + 182, spY + 46);
-
-    // Nitrous Oxide Bar
-    ctx.textAlign = 'left';
-    ctx.fillStyle = '#4de1ff';
-    ctx.font = '700 11px Orbitron, sans-serif';
-    ctx.fillText('N2O', spX + 16, spY + 79);
-
-    ctx.fillStyle = 'rgba(255,255,255,0.12)';
-    ctx.beginPath();
-    ctx.roundRect(spX + 52, spY + 70, 150, 10, 5);
-    ctx.fill();
-
-    const nitroGrad = ctx.createLinearGradient(spX + 52, 0, spX + 202, 0);
-    nitroGrad.addColorStop(0, '#0077b6');
-    nitroGrad.addColorStop(1, '#00f5d4');
-    ctx.fillStyle = nitroGrad;
-    ctx.beginPath();
-    ctx.roundRect(spX + 52, spY + 70, 150 * (player.nitro / 100), 10, 5);
-    ctx.fill();
-
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(label, car.x, car.y - 22);
     ctx.restore();
-  }
-
-  // --- CENTER OVERLAYS: Countdown & Finish Banner ---
-  if (gameState === 'countdown') {
-    const countNum = Math.ceil(countdown);
-    drawBanner(
-      countNum > 0 ? String(countNum) : 'GO!',
-      gameMode === 'mp' ? `1V1 VS ${opponentName.toUpperCase()}` : 'GET READY TO RACE',
-      '#ff9d00'
-    );
-  } else if (gameState === 'finished') {
-    const won = winner === 'PLAYER';
-    const winTitle = won ? `${playerName.toUpperCase()} WINS!` : `${opponentName.toUpperCase()} WINS!`;
-    const subText = gameMode === 'mp'
-      ? `Final Time: ${raceTimer.toFixed(2)}s  •  Room: ${roomCode}`
-      : `Final Time: ${raceTimer.toFixed(2)}s  •  Press R to Race Again`;
-    drawBanner(
-      winTitle,
-      subText,
-      won ? '#ff9d00' : '#ff4d4d'
-    );
   }
 }
 
-function drawBanner(title, subtitle, accentColor) {
-  ctx.save();
-  const bw = Math.min(480, viewW - 40);
-  const bh = 135;
-  const bx = (viewW - bw) / 2;
-  const by = (viewH - bh) / 2 - 20;
+function drawParticles() {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    const alpha = Math.max(0, p.life / p.maxLife);
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, Math.max(1, p.size), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
 
-  ctx.fillStyle = 'rgba(10, 13, 18, 0.88)';
-  ctx.strokeStyle = accentColor;
+function drawMinimap() {
+  const mapW = 190;
+  const mapH = 142;
+  const pad = 18;
+  const x0 = canvas.width - mapW - pad;
+  const y0 = pad;
+
+  ctx.save();
+  // Minimap background card
+  ctx.fillStyle = 'rgba(11, 15, 22, 0.82)';
+  ctx.strokeStyle = 'rgba(255, 157, 0, 0.45)';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.roundRect(x0, y0, mapW, mapH, 12);
+  ctx.fill();
+  ctx.stroke();
+
+  const scaleX = (mapW - 24) / WORLD_W;
+  const scaleY = (mapH - 24) / WORLD_H;
+  const ox = x0 + 12;
+  const oy = y0 + 12;
+
+  // Circuit outline
+  ctx.strokeStyle = '#64748b';
+  ctx.lineWidth = 5;
+  ctx.beginPath();
+  trackSamples.forEach((p, i) => {
+    const mx = ox + p.x * scaleX;
+    const my = oy + p.y * scaleY;
+    if (i === 0) ctx.moveTo(mx, my);
+    else ctx.lineTo(mx, my);
+  });
+  ctx.closePath();
+  ctx.stroke();
+
+  // Start marker
+  const sp = trackSamples[45];
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(ox + sp.x * scaleX - 3, oy + sp.y * scaleY - 3, 6, 6);
+
+  // Opponent dot
+  ctx.fillStyle = '#ef4444';
+  ctx.beginPath();
+  ctx.arc(ox + ai.x * scaleX, oy + ai.y * scaleY, 4.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Player dot
+  ctx.fillStyle = '#38bdf8';
+  ctx.beginPath();
+  ctx.arc(ox + player.x * scaleX, oy + player.y * scaleY, 5, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.restore();
+}
+
+function drawHUD() {
+  const pad = 18;
+
+  // 1. Top-Left Race Telemetry Card (Position, Lap, Timer)
+  ctx.save();
+  ctx.fillStyle = 'rgba(11, 15, 22, 0.82)';
+  ctx.strokeStyle = 'rgba(255, 157, 0, 0.45)';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.roundRect(pad, pad, 235, 96, 12);
+  ctx.fill();
+  ctx.stroke();
+
+  const isFirst = player.totalProgress >= ai.totalProgress;
+  ctx.font = '900 32px Orbitron, sans-serif';
+  ctx.fillStyle = isFirst ? '#ff9d00' : '#e2e8f0';
+  ctx.textAlign = 'left';
+  ctx.fillText(isFirst ? '1ST' : '2ND', pad + 16, pad + 42);
+
+  ctx.font = '700 13px Rajdhani, sans-serif';
+  ctx.fillStyle = '#94a3b8';
+  ctx.fillText('POS', pad + 20, pad + 58);
+
+  // Lap & Time
+  ctx.font = '700 18px Orbitron, sans-serif';
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText(`LAP ${Math.min(player.lap, TOTAL_LAPS)}/${TOTAL_LAPS}`, pad + 98, pad + 36);
+
+  ctx.font = '600 17px Rajdhani, sans-serif';
+  ctx.fillStyle = '#cbd5e1';
+  ctx.fillText(`TIME ${raceTimer.toFixed(2)}s`, pad + 98, pad + 60);
+
+  if (gameMode === 'mp') {
+    ctx.font = '700 12px Orbitron, sans-serif';
+    ctx.fillStyle = '#4de1ff';
+    ctx.fillText(`1V1 LIVE • ROOM ${roomCode} • ${networkPingMs}MS`, pad + 16, pad + 82);
+  } else {
+    ctx.font = '700 12px Orbitron, sans-serif';
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillText('SOLO SPRINT VS AI', pad + 16, pad + 82);
+  }
+  ctx.restore();
+
+  // 2. Bottom-Right NFS Digital Speedometer & Nitrous Bar
+  const speedKmh = Math.round(Math.hypot(player.vx, player.vy) * 0.38);
+  const gear = speedKmh < 45 ? 1 : speedKmh < 95 ? 2 : speedKmh < 145 ? 3 : speedKmh < 200 ? 4 : speedKmh < 250 ? 5 : 6;
+
+  const boxW = 220;
+  const boxH = 88;
+  const sx = canvas.width - boxW - pad;
+  const sy = canvas.height - boxH - pad - (window.innerWidth <= 820 ? 75 : 0);
+
+  ctx.save();
+  ctx.fillStyle = 'rgba(11, 15, 22, 0.85)';
+  ctx.strokeStyle = player.isNitro ? '#00e5ff' : 'rgba(255, 157, 0, 0.45)';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.roundRect(sx, sy, boxW, boxH, 12);
+  ctx.fill();
+  ctx.stroke();
+
+  // Speed digits
+  ctx.font = '900 36px Orbitron, sans-serif';
+  ctx.fillStyle = player.isNitro ? '#4de1ff' : '#ffffff';
+  ctx.textAlign = 'right';
+  ctx.fillText(String(speedKmh).padStart(3, '0'), sx + 135, sy + 44);
+
+  ctx.font = '700 13px Rajdhani, sans-serif';
+  ctx.fillStyle = '#94a3b8';
+  ctx.textAlign = 'left';
+  ctx.fillText('KM/H', sx + 142, sy + 42);
+
+  // Gear indicator badge
+  ctx.fillStyle = '#ff9d00';
+  ctx.beginPath();
+  ctx.roundRect(sx + 182, sy + 16, 24, 28, 5);
+  ctx.fill();
+  ctx.fillStyle = '#0d0f14';
+  ctx.font = '900 17px Orbitron, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(String(gear), sx + 194, sy + 36);
+
+  // Nitrous Bar
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.12)';
+  ctx.beginPath();
+  ctx.roundRect(sx + 14, sy + 58, boxW - 28, 12, 6);
+  ctx.fill();
+
+  const nitroGrad = ctx.createLinearGradient(sx + 14, 0, sx + boxW - 14, 0);
+  nitroGrad.addColorStop(0, '#0284c7');
+  nitroGrad.addColorStop(1, '#38bdf8');
+  ctx.fillStyle = nitroGrad;
+  ctx.beginPath();
+  ctx.roundRect(sx + 14, sy + 58, (boxW - 28) * (player.nitro / 100), 12, 6);
+  ctx.fill();
+
+  ctx.font = '700 10px Orbitron, sans-serif';
+  ctx.fillStyle = '#e0f2fe';
+  ctx.textAlign = 'left';
+  ctx.fillText('N2O BOOST', sx + 18, sy + 67);
+  ctx.restore();
+
+  // 3. Minimap
+  drawMinimap();
+
+  // 4. Center Overlay Messages (Countdown / Finish)
+  if (gameState === 'countdown') {
+    const countVal = Math.ceil(countdownTimer);
+    drawCenterBanner(countVal > 0 ? String(countVal) : 'GO!', 'ENGINES READY — ROCKPORT SPRINT');
+  } else if (gameState === 'finished') {
+    const subtitle = gameMode === 'mp'
+      ? `Finished in ${raceTimer.toFixed(2)}s • ${mpRole === 'host' ? 'Click below for rematch' : 'Waiting for host rematch'}`
+      : `Finished in ${raceTimer.toFixed(2)}s • Press R or click below to race again`;
+    drawCenterBanner(`${winnerName} WINS!`, subtitle);
+  }
+}
+
+function drawCenterBanner(title, subtitle) {
+  ctx.save();
+  const w = Math.min(540, canvas.width - 40);
+  const h = 136;
+  const x = (canvas.width - w) / 2;
+  const y = (canvas.height - h) / 2 - 20;
+
+  ctx.fillStyle = 'rgba(10, 14, 20, 0.88)';
+  ctx.strokeStyle = '#ff9d00';
   ctx.lineWidth = 2;
   ctx.beginPath();
-  ctx.roundRect(bx, by, bw, bh, 16);
+  ctx.roundRect(x, y, w, h, 16);
   ctx.fill();
   ctx.stroke();
 
-  ctx.fillStyle = accentColor;
   ctx.font = '900 40px Orbitron, sans-serif';
+  ctx.fillStyle = '#ff9d00';
   ctx.textAlign = 'center';
-  ctx.fillText(title, viewW / 2, by + 62);
+  ctx.fillText(title, canvas.width / 2, y + 60);
 
-  ctx.fillStyle = '#e0e6ed';
   ctx.font = '600 17px Rajdhani, sans-serif';
-  ctx.fillText(subtitle, viewW / 2, by + 98);
+  ctx.fillStyle = '#e2e8f0';
+  ctx.fillText(subtitle, canvas.width / 2, y + 96);
   ctx.restore();
 }
 
-/**
- * Main Frame Render
- */
-function render() {
-  if (!player || !ai) return;
+// --- MAIN LOOP ---
+function update(dt) {
+  if (!isLoaded) return;
 
-  ctx.fillStyle = '#0d130d';
-  ctx.fillRect(0, 0, viewW, viewH);
+  // Update particles
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.size += p.grow * dt;
+    p.life -= dt;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+
+  if (gameState === 'countdown') {
+    countdownTimer -= dt;
+    if (countdownTimer <= 0) {
+      gameState = 'racing';
+    }
+  } else if (gameState === 'racing') {
+    raceTimer += dt;
+    updatePlayerPhysics(player, dt);
+    updateOpponent(dt);
+    resolveCarCollisions();
+
+    if (gameMode === 'mp') {
+      syncPlayerTelemetryToServer();
+    }
+  } else if (gameState === 'finished' && gameMode === 'mp') {
+    syncPlayerTelemetryToServer();
+  }
+
+  // Smooth camera tracking with dynamic speed zoom & lookahead
+  const speed = Math.hypot(player.vx, player.vy);
+  const targetZoom = Math.max(0.72, 0.98 - (speed / 950) * 0.24);
+  camera.zoom += (targetZoom - camera.zoom) * 4 * dt;
+
+  const lookAheadX = player.x + player.vx * 0.22;
+  const lookAheadY = player.y + player.vy * 0.22;
+  camera.x += (lookAheadX - camera.x) * 8 * dt;
+  camera.y += (lookAheadY - camera.y) * 8 * dt;
+
+  if (camera.shake > 0) {
+    camera.shake = Math.max(0, camera.shake - 22 * dt);
+  }
+}
+
+function render() {
+  ctx.fillStyle = '#0a0c10';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  if (!isLoaded) return;
 
   ctx.save();
   const shakeX = (Math.random() - 0.5) * camera.shake;
   const shakeY = (Math.random() - 0.5) * camera.shake;
 
-  ctx.translate(viewW / 2 + shakeX, viewH / 2 + shakeY);
+  ctx.translate(canvas.width / 2 + shakeX, canvas.height / 2 + shakeY);
   ctx.scale(camera.zoom, camera.zoom);
   ctx.translate(-camera.x, -camera.y);
 
-  // Draw Preloaded World Map & Persistent Skid Marks
+  // Draw pre-baked circuit & tire skid layers
   ctx.drawImage(mapCanvas, 0, 0);
   ctx.drawImage(skidCanvas, 0, 0);
 
-  // Draw Particles (Smoke, Flames, Sparks)
-  for (const p of particles) {
-    const alpha = Math.max(0, p.life / p.maxLife);
-    ctx.globalAlpha = alpha;
-    ctx.fillStyle = p.color;
-    ctx.beginPath();
-    ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
-    ctx.fill();
-  }
-  ctx.globalAlpha = 1;
-
-  // Draw Opponent Car (Friend in 1v1 MP or AI in Solo)
-  const oppLivery = LIVERIES[opponentLiveryIdx] || LIVERIES[1];
-  const oppTag = gameMode === 'mp' ? opponentName : 'AI RIVAL';
-  drawSportsCar(ai, oppLivery.primary, oppLivery.stripe, oppLivery.accent, oppTag);
-
-  // Draw Player Car
-  const myLivery = LIVERIES[selectedLiveryIdx] || LIVERIES[0];
-  drawSportsCar(player, myLivery.primary, myLivery.stripe, myLivery.accent);
+  drawParticles();
+  drawCar(ai);
+  drawCar(player);
 
   ctx.restore();
 
-  // Draw Screen-Space HUD
   drawHUD();
 }
 
-/**
- * Main Game Loop
- */
-let lastTimestamp = performance.now();
+let lastFrameTime = performance.now();
 function gameLoop(now) {
-  const dt = Math.min(0.05, (now - lastTimestamp) / 1000);
-  lastTimestamp = now;
+  const dt = Math.min(0.05, (now - lastFrameTime) / 1000);
+  lastFrameTime = now;
 
-  if (gameState === 'countdown') {
-    if (gameMode === 'mp' && raceStartTimestamp > 0) {
-      const remaining = (raceStartTimestamp - Date.now()) / 1000;
-      countdown = Math.max(0, remaining);
-      if (remaining <= 0) {
-        gameState = 'racing';
-      }
-    } else {
-      countdown -= dt;
-      if (countdown <= 0) {
-        gameState = 'racing';
-      }
-    }
-    updateEffectsAndCamera(dt);
-  } else if (gameState === 'racing') {
-    raceTimer += dt;
-    updatePlayer(dt);
-    updateOpponent(dt);
-    updateEffectsAndCamera(dt);
-
-    // Sync local player state to Firestore ~15 times per second
-    if (gameMode === 'mp' && now - lastSyncTime > 65) {
-      lastSyncTime = now;
-      pushPlayerStateToFirestore(false);
-    }
-  } else if (gameState === 'finished') {
-    // Let cars coast smoothly after crossing the finish line
-    player.vx *= Math.pow(0.4, dt);
-    player.vy *= Math.pow(0.4, dt);
-    player.x += player.vx * dt;
-    player.y += player.vy * dt;
-    if (gameMode === 'solo') {
-      ai.vx *= Math.pow(0.4, dt);
-      ai.vy *= Math.pow(0.4, dt);
-      ai.x += ai.vx * dt;
-      ai.y += ai.vy * dt;
-    } else {
-      updateOpponent(dt);
-    }
-    updateEffectsAndCamera(dt);
-  }
-
+  update(dt);
   render();
   requestAnimationFrame(gameLoop);
 }
 
-// ============================================================================
-// 1V1 MULTIPLAYER FIRESTORE LOBBY & REAL-TIME SYNC LOGIC
-// ============================================================================
-
-function getRoomDocRef(code) {
-  return doc(db, 'artifacts', appId, 'public', 'data', 'rockport_rooms', code);
-}
-
+// --- MULTIPLAYER LOBBY & SYNC LOGIC ---
 function generateRoomCode() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   let code = '';
   for (let i = 0; i < 5; i++) {
-    code += chars.charAt(Math.floor(Math.random() * chars.length));
+    code += chars[Math.floor(Math.random() * chars.length)];
   }
   return code;
+}
+
+function getRoomDocRef(code) {
+  return doc(db, 'artifacts', appId, 'public', 'data', 'race_rooms', code);
 }
 
 function readPlayerPrefsFromUI() {
@@ -1985,41 +1840,192 @@ function readPlayerPrefsFromUI() {
   playerName = rawName || 'RACER';
 }
 
+function openRoomWaitingView(code) {
+  document.getElementById('lobby-main-view').style.display = 'none';
+  document.getElementById('lobby-room-view').style.display = 'block';
+  document.getElementById('display-room-code').textContent = code;
+}
+
+function subscribeToRoom(code) {
+  if (roomUnsubscribe) roomUnsubscribe();
+
+  roomUnsubscribe = onSnapshot(getRoomDocRef(code), (snap) => {
+    if (!snap.exists()) {
+      document.getElementById('room-status').textContent = 'Room closed by host.';
+      return;
+    }
+    const data = snap.data();
+    handleRoomDataUpdate(data);
+  }, (err) => {
+    console.error("Room snapshot error:", err);
+  });
+}
+
+function handleRoomDataUpdate(data) {
+  const hostName = data.host?.name || 'Host';
+  const guestName = data.guest?.name || null;
+
+  document.getElementById('slot-host-name').textContent = `${hostName} ${mpRole === 'host' ? '(You)' : ''}`;
+  const guestSlotEl = document.getElementById('slot-guest-name');
+  const guestBadgeEl = document.getElementById('slot-guest-badge');
+  const startBtn = document.getElementById('btn-start-mp-race');
+
+  if (guestName) {
+    guestSlotEl.textContent = `${guestName} ${mpRole === 'guest' ? '(You)' : ''}`;
+    guestBadgeEl.textContent = 'READY';
+    guestBadgeEl.classList.remove('waiting');
+
+    if (mpRole === 'host') {
+      startBtn.disabled = false;
+      startBtn.textContent = 'START 1V1 RACE';
+    } else {
+      startBtn.disabled = true;
+      startBtn.textContent = 'WAITING FOR HOST TO START...';
+    }
+  } else {
+    guestSlotEl.textContent = 'Waiting for friend to join...';
+    guestBadgeEl.textContent = 'WAITING';
+    guestBadgeEl.classList.add('waiting');
+    startBtn.disabled = true;
+    startBtn.textContent = 'WAITING FOR PLAYER 2...';
+  }
+
+  // Trigger race start / rematch when host starts round
+  if (data.status === 'racing' && data.round && data.round !== activeRound) {
+    activeRound = data.round;
+    if (mpRole === 'host' && data.guest) {
+      opponentName = data.guest.name || 'FRIEND';
+      opponentLiveryIdx = data.guest.livery ?? 1;
+    } else if (mpRole === 'guest' && data.host) {
+      opponentName = data.host.name || 'HOST';
+      opponentLiveryIdx = data.host.livery ?? 0;
+    }
+
+    document.getElementById('lobby-overlay').style.display = 'none';
+    resetRace(data);
+    canvas.focus();
+  }
+
+  // Live telemetry updates during race
+  if (gameState === 'countdown' || gameState === 'racing' || gameState === 'finished') {
+    const oppData = mpRole === 'host' ? data.guest : data.host;
+    if (oppData && ai) {
+      if (typeof oppData.x === 'number' && oppData.x !== 0) {
+        ai.targetX = oppData.x;
+        ai.targetY = oppData.y;
+        ai.vx = oppData.vx || 0;
+        ai.vy = oppData.vy || 0;
+        ai.targetAngle = oppData.angle || 0;
+        ai.isNitro = !!oppData.isNitro;
+        ai.isDrifting = !!oppData.isDrifting;
+        ai.isBraking = !!oppData.isBraking;
+        ai.totalProgress = oppData.totalProgress ?? ai.totalProgress;
+        ai.lap = oppData.lap ?? ai.lap;
+        ai.finished = !!oppData.finished;
+
+        if (oppData.sentAt) {
+          networkPingMs = Math.max(4, Math.min(999, Math.abs(Date.now() - oppData.sentAt)));
+        }
+      }
+    }
+  }
+}
+
+function cleanupPeer() {
+  if (peerConn) {
+    try { peerConn.close(); } catch (_) {}
+    peerConn = null;
+  }
+  if (peerInstance) {
+    try { peerInstance.destroy(); } catch (_) {}
+    peerInstance = null;
+  }
+}
+
+function attachPeerConnectionHandlers(conn) {
+  peerConn = conn;
+  conn.on('data', (msg) => {
+    if (!msg) return;
+    if (msg.type === 'JOIN_REQUEST' && mpRole === 'host' && localRoomState) {
+      localRoomState.guest = msg.guest;
+      conn.send({ type: 'ROOM_STATE', state: localRoomState });
+      handleRoomDataUpdate(localRoomState);
+    } else if (msg.type === 'ROOM_STATE') {
+      localRoomState = msg.state;
+      handleRoomDataUpdate(localRoomState);
+    } else if (msg.type === 'TELEMETRY' && localRoomState) {
+      localRoomState[msg.role] = msg.payload;
+      handleRoomDataUpdate(localRoomState);
+    }
+  });
+
+  conn.on('close', () => {
+    const roomStatus = document.getElementById('room-status');
+    if (roomStatus) roomStatus.textContent = 'Friend disconnected from lobby.';
+  });
+}
+
 async function createMultiplayerRoom() {
   const statusEl = document.getElementById('lobby-status');
-  if (!db || !currentUser) {
-    statusEl.textContent = 'Connecting to server... please try again in a second.';
+  readPlayerPrefsFromUI();
+
+  const code = generateRoomCode();
+  roomCode = code;
+  mpRole = 'host';
+  gameMode = 'mp';
+
+  const initialRoomData = {
+    code,
+    status: 'waiting',
+    raceStartAt: 0,
+    round: 1,
+    host: {
+      uid: currentUser ? currentUser.uid : 'host-1',
+      name: playerName,
+      livery: selectedLiveryIdx,
+      x: 0, y: 0, vx: 0, vy: 0, angle: 0,
+      isNitro: false, isDrifting: false, isBraking: false,
+      totalProgress: -0.012, lap: 1, finished: false, sentAt: Date.now()
+    },
+    guest: null
+  };
+
+  if (usePeerJsMP || !db) {
+    if (typeof window.Peer === 'undefined') {
+      statusEl.textContent = 'Multiplayer library failed to load. Check internet connection.';
+      return;
+    }
+    statusEl.textContent = 'Opening online P2P room...';
+    cleanupPeer();
+    localRoomState = initialRoomData;
+
+    peerInstance = new window.Peer('rockport-sprint-' + code, { debug: 0 });
+    peerInstance.on('open', () => {
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.set('room', code);
+        window.history.replaceState({}, '', url.toString());
+      } catch (_) {}
+      openRoomWaitingView(code);
+      document.getElementById('room-status').textContent = 'Online P2P Room Ready! Share the invite link or code.';
+    });
+
+    peerInstance.on('connection', (conn) => {
+      attachPeerConnectionHandlers(conn);
+    });
+
+    peerInstance.on('error', (err) => {
+      console.error('PeerJS Host Error:', err);
+      statusEl.textContent = 'Could not open room (' + err.type + '). Try again.';
+    });
     return;
   }
 
-  readPlayerPrefsFromUI();
   statusEl.textContent = 'Creating 1v1 room...';
 
   try {
-    const code = generateRoomCode();
-    roomCode = code;
-    mpRole = 'host';
-    gameMode = 'mp';
-
-    const initialRoomData = {
-      code,
-      status: 'waiting', // 'waiting' | 'racing'
-      raceStartAt: 0,
-      round: 1,
-      host: {
-        uid: currentUser.uid,
-        name: playerName,
-        livery: selectedLiveryIdx,
-        x: 0, y: 0, vx: 0, vy: 0, angle: 0,
-        isNitro: false, isDrifting: false, isBraking: false,
-        totalProgress: -0.012, lap: 1, finished: false, sentAt: Date.now()
-      },
-      guest: null
-    };
-
     await setDoc(getRoomDocRef(code), initialRoomData);
 
-    // Update URL cleanly with ?room=CODE
     try {
       const url = new URL(window.location.href);
       url.searchParams.set('room', code);
@@ -2041,154 +2047,114 @@ async function joinMultiplayerRoom(targetCode) {
     statusEl.textContent = 'Enter a valid 5-character room code.';
     return;
   }
-  if (!db || !currentUser) {
-    statusEl.textContent = 'Connecting to server... please try again.';
+
+  readPlayerPrefsFromUI();
+
+  if (usePeerJsMP || !db) {
+    if (typeof window.Peer === 'undefined') {
+      statusEl.textContent = 'Multiplayer library failed to load. Check internet connection.';
+      return;
+    }
+    statusEl.textContent = `Connecting to friend's room ${cleanCode}...`;
+    cleanupPeer();
+    roomCode = cleanCode;
+    mpRole = 'guest';
+    gameMode = 'mp';
+
+    peerInstance = new window.Peer({ debug: 0 });
+    peerInstance.on('open', () => {
+      const conn = peerInstance.connect('rockport-sprint-' + cleanCode, { reliable: true });
+      conn.on('open', () => {
+        attachPeerConnectionHandlers(conn);
+        openRoomWaitingView(cleanCode);
+        conn.send({
+          type: 'JOIN_REQUEST',
+          guest: {
+            uid: currentUser ? currentUser.uid : 'guest-2',
+            name: playerName,
+            livery: selectedLiveryIdx,
+            x: 0, y: 0, vx: 0, vy: 0, angle: 0,
+            isNitro: false, isDrifting: false, isBraking: false,
+            totalProgress: -0.008, lap: 1, finished: false, sentAt: Date.now()
+          }
+        });
+      });
+      conn.on('error', () => {
+        statusEl.textContent = `Could not reach room "${cleanCode}".`;
+      });
+    });
+
+    peerInstance.on('error', (err) => {
+      console.error('PeerJS Join Error:', err);
+      statusEl.textContent = `Room "${cleanCode}" not found or offline.`;
+    });
     return;
   }
 
-  readPlayerPrefsFromUI();
   statusEl.textContent = `Joining room ${cleanCode}...`;
 
   try {
-    const roomRef = getRoomDocRef(cleanCode);
-    const snap = await getDoc(roomRef);
-
+    const ref = getRoomDocRef(cleanCode);
+    const snap = await getDoc(ref);
     if (!snap.exists()) {
-      statusEl.textContent = `Room "${cleanCode}" not found! Check the code.`;
+      statusEl.textContent = `Room "${cleanCode}" not found.`;
       return;
     }
 
     const data = snap.data();
     if (data.guest && data.guest.uid !== currentUser.uid) {
-      statusEl.textContent = 'Room is already full (2/2 players).';
+      statusEl.textContent = 'Room is already full (2/2 racers).';
       return;
     }
 
     roomCode = cleanCode;
-    mpRole = (data.host && data.host.uid === currentUser.uid) ? 'host' : 'guest';
+    mpRole = 'guest';
     gameMode = 'mp';
 
-    if (mpRole === 'guest') {
-      await updateDoc(roomRef, {
-        guest: {
-          uid: currentUser.uid,
-          name: playerName,
-          livery: selectedLiveryIdx,
-          x: 0, y: 0, vx: 0, vy: 0, angle: 0,
-          isNitro: false, isDrifting: false, isBraking: false,
-          totalProgress: -0.008, lap: 1, finished: false, sentAt: Date.now()
-        }
-      });
-    }
+    await updateDoc(ref, {
+      guest: {
+        uid: currentUser.uid,
+        name: playerName,
+        livery: selectedLiveryIdx,
+        x: 0, y: 0, vx: 0, vy: 0, angle: 0,
+        isNitro: false, isDrifting: false, isBraking: false,
+        totalProgress: -0.008, lap: 1, finished: false, sentAt: Date.now()
+      }
+    });
 
     openRoomWaitingView(cleanCode);
     subscribeToRoom(cleanCode);
   } catch (err) {
     console.error(err);
-    statusEl.textContent = 'Could not join room. Try again.';
+    statusEl.textContent = 'Could not join room. Check code & retry.';
   }
-}
-
-function openRoomWaitingView(code) {
-  document.getElementById('lobby-status').textContent = '';
-  document.getElementById('lobby-main-view').style.display = 'none';
-  document.getElementById('lobby-room-view').style.display = 'block';
-  document.getElementById('display-room-code').textContent = code;
-
-  const startBtn = document.getElementById('btn-start-mp-race');
-  if (mpRole === 'host') {
-    startBtn.disabled = true;
-    startBtn.textContent = 'WAITING FOR FRIEND TO JOIN...';
-  } else {
-    startBtn.disabled = true;
-    startBtn.textContent = 'WAITING FOR HOST TO START...';
-  }
-}
-
-let activeRound = 0;
-
-function subscribeToRoom(code) {
-  if (roomUnsubscribe) roomUnsubscribe();
-
-  roomUnsubscribe = onSnapshot(getRoomDocRef(code), (snap) => {
-    if (!snap.exists()) return;
-    const data = snap.data();
-
-    const hostSlot = document.getElementById('slot-host-name');
-    const guestSlot = document.getElementById('slot-guest-name');
-    const guestBadge = document.getElementById('slot-guest-badge');
-    const startBtn = document.getElementById('btn-start-mp-race');
-
-    if (data.host) {
-      hostSlot.textContent = `${data.host.name} (Host)`;
-    }
-
-    if (data.guest) {
-      guestSlot.textContent = `${data.guest.name} (Challenger)`;
-      guestBadge.textContent = 'JOINED!';
-      guestBadge.classList.remove('waiting');
-
-      if (mpRole === 'host') {
-        startBtn.disabled = false;
-        startBtn.textContent = 'START 1V1 RACE NOW!';
-      } else {
-        startBtn.textContent = 'CONNECTED! HOST STARTING SOON...';
-      }
-    } else {
-      guestSlot.textContent = 'Waiting for friend...';
-      guestBadge.textContent = 'WAITING';
-      guestBadge.classList.add('waiting');
-      if (mpRole === 'host') {
-        startBtn.disabled = true;
-        startBtn.textContent = 'WAITING FOR FRIEND TO JOIN...';
-      }
-    }
-
-    // Check if host triggered race start or rematch
-    if (data.status === 'racing' && data.round !== activeRound) {
-      activeRound = data.round;
-      const oppData = mpRole === 'host' ? data.guest : data.host;
-      if (oppData) {
-        opponentName = oppData.name || 'RIVAL';
-        opponentLiveryIdx = typeof oppData.livery === 'number' ? oppData.livery : 1;
-      }
-
-      document.getElementById('lobby-overlay').style.display = 'none';
-      resetRace();
-      raceStartTimestamp = data.raceStartAt || (Date.now() + 3000);
-      canvas.focus();
-    }
-
-    // Live telemetry updates during race
-    if (gameState === 'countdown' || gameState === 'racing' || gameState === 'finished') {
-      const oppData = mpRole === 'host' ? data.guest : data.host;
-      if (oppData && ai) {
-        if (typeof oppData.x === 'number' && oppData.x !== 0) {
-          ai.targetX = oppData.x;
-          ai.targetY = oppData.y;
-          ai.vx = oppData.vx || 0;
-          ai.vy = oppData.vy || 0;
-          ai.targetAngle = oppData.angle || 0;
-          ai.isNitro = !!oppData.isNitro;
-          ai.isDrifting = !!oppData.isDrifting;
-          ai.isBraking = !!oppData.isBraking;
-          ai.totalProgress = oppData.totalProgress ?? ai.totalProgress;
-          ai.lap = oppData.lap ?? ai.lap;
-          ai.finished = !!oppData.finished;
-
-          if (oppData.sentAt) {
-            networkPingMs = Math.max(12, Math.min(999, Math.abs(Date.now() - oppData.sentAt)));
-          }
-        }
-      }
-    }
-  }, (err) => {
-    console.error("Room listener error:", err);
-  });
 }
 
 async function hostLaunchRace() {
-  if (!db || !roomCode || mpRole !== 'host') return;
+  if (!roomCode || mpRole !== 'host') return;
+
+  if (usePeerJsMP || !db) {
+    if (!localRoomState) return;
+    localRoomState.status = 'racing';
+    localRoomState.round = (activeRound || 0) + 1;
+    localRoomState.raceStartAt = Date.now() + 3200;
+    if (localRoomState.host) {
+      localRoomState.host.finished = false;
+      localRoomState.host.totalProgress = -0.012;
+      localRoomState.host.lap = 1;
+    }
+    if (localRoomState.guest) {
+      localRoomState.guest.finished = false;
+      localRoomState.guest.totalProgress = -0.008;
+      localRoomState.guest.lap = 1;
+    }
+    if (peerConn && peerConn.open) {
+      peerConn.send({ type: 'ROOM_STATE', state: localRoomState });
+    }
+    handleRoomDataUpdate(localRoomState);
+    return;
+  }
+
   try {
     await updateDoc(getRoomDocRef(roomCode), {
       status: 'racing',
@@ -2206,44 +2172,65 @@ async function hostLaunchRace() {
   }
 }
 
-async function pushPlayerStateToFirestore(force) {
-  if (!db || !roomCode || !mpRole || !player) return;
+async function syncPlayerTelemetryToServer() {
+  if (!roomCode || !mpRole || !player) return;
+  const now = performance.now();
+  if (now - lastSyncSend < 65) return;
+  lastSyncSend = now;
+
   const prefix = mpRole === 'host' ? 'host' : 'guest';
+  const payload = {
+    uid: currentUser ? currentUser.uid : prefix,
+    name: player.name,
+    livery: selectedLiveryIdx,
+    x: Math.round(player.x * 10) / 10,
+    y: Math.round(player.y * 10) / 10,
+    vx: Math.round(player.vx),
+    vy: Math.round(player.vy),
+    angle: Math.round(player.angle * 1000) / 1000,
+    isNitro: player.isNitro,
+    isDrifting: player.isDrifting,
+    isBraking: player.isBraking,
+    totalProgress: Math.round(player.totalProgress * 10000) / 10000,
+    lap: player.lap,
+    finished: player.finished,
+    sentAt: Date.now()
+  };
+
+  if (usePeerJsMP || !db) {
+    if (peerConn && peerConn.open) {
+      peerConn.send({ type: 'TELEMETRY', role: prefix, payload });
+    }
+    return;
+  }
+
   try {
     await updateDoc(getRoomDocRef(roomCode), {
-      [`${prefix}.x`]: Math.round(player.x * 10) / 10,
-      [`${prefix}.y`]: Math.round(player.y * 10) / 10,
-      [`${prefix}.vx`]: Math.round(player.vx * 10) / 10,
-      [`${prefix}.vy`]: Math.round(player.vy * 10) / 10,
-      [`${prefix}.angle`]: Math.round(player.angle * 1000) / 1000,
-      [`${prefix}.isNitro`]: player.isNitro,
-      [`${prefix}.isDrifting`]: player.isDrifting,
-      [`${prefix}.isBraking`]: player.isBraking,
-      [`${prefix}.totalProgress`]: Math.round(player.totalProgress * 10000) / 10000,
-      [`${prefix}.lap`]: player.lap,
-      [`${prefix}.finished`]: player.finished,
-      [`${prefix}.sentAt`]: Date.now()
+      [prefix]: payload
     });
   } catch (_) {
-    // Ignore transient network drops
+    // Ignore transient frame write drops
   }
 }
 
 function copyInviteLinkToClipboard() {
-  const url = new URL(window.location.href);
-  url.searchParams.set('room', roomCode);
-  const inviteUrl = url.toString();
+  if (!roomCode) return;
+  let shareUrl = window.location.href;
+  try {
+    const url = new URL(window.location.href);
+    url.searchParams.set('room', roomCode);
+    shareUrl = url.toString();
+  } catch (_) {}
 
   const tempInput = document.createElement('input');
-  tempInput.value = inviteUrl;
+  tempInput.value = shareUrl;
   document.body.appendChild(tempInput);
   tempInput.select();
   document.execCommand('copy');
   document.body.removeChild(tempInput);
 
-  const status = document.getElementById('room-status');
-  status.textContent = 'Invite link copied! Paste & send it to your friend.';
-  setTimeout(() => { status.textContent = ''; }, 3500);
+  const roomStatus = document.getElementById('room-status');
+  roomStatus.textContent = `Invite link copied! Send it or share code: ${roomCode}`;
 }
 
 function leaveLobbyToMain() {
@@ -2251,6 +2238,8 @@ function leaveLobbyToMain() {
     roomUnsubscribe();
     roomUnsubscribe = null;
   }
+  cleanupPeer();
+  localRoomState = null;
   roomCode = null;
   mpRole = null;
   gameMode = 'solo';
@@ -2261,7 +2250,7 @@ function leaveLobbyToMain() {
   document.getElementById('lobby-status').textContent = '';
 }
 
-// Bind Lobby UI Controls
+// --- LOBBY UI EVENT LISTENERS ---
 document.querySelectorAll('.color-swatch').forEach(swatch => {
   swatch.addEventListener('click', () => {
     document.querySelectorAll('.color-swatch').forEach(s => s.classList.remove('selected'));
@@ -2271,9 +2260,11 @@ document.querySelectorAll('.color-swatch').forEach(swatch => {
 });
 
 document.getElementById('btn-create-room').addEventListener('click', createMultiplayerRoom);
+
 document.getElementById('btn-join-room').addEventListener('click', () => {
   joinMultiplayerRoom(document.getElementById('join-code-input').value);
 });
+
 document.getElementById('btn-copy-invite').addEventListener('click', copyInviteLinkToClipboard);
 document.getElementById('btn-start-mp-race').addEventListener('click', hostLaunchRace);
 document.getElementById('btn-leave-room').addEventListener('click', leaveLobbyToMain);
@@ -2281,65 +2272,73 @@ document.getElementById('btn-leave-room').addEventListener('click', leaveLobbyTo
 document.getElementById('btn-solo-ai').addEventListener('click', () => {
   readPlayerPrefsFromUI();
   gameMode = 'solo';
-  opponentName = 'AI RIVAL';
-  opponentLiveryIdx = (selectedLiveryIdx + 1) % LIVERIES.length;
+  opponentName = 'RAZOR (AI)';
+  opponentLiveryIdx = selectedLiveryIdx === 1 ? 0 : 1;
   document.getElementById('lobby-overlay').style.display = 'none';
   resetRace();
   canvas.focus();
 });
 
 document.getElementById('rematch-btn').addEventListener('click', () => {
-  if (gameMode === 'solo') {
+  if (gameMode === 'mp' && mpRole === 'host') {
+    hostLaunchRace();
+  } else if (gameMode === 'solo') {
     resetRace();
     canvas.focus();
-  } else if (mpRole === 'host') {
-    hostLaunchRace();
   }
 });
 
-/**
- * Asynchronous Preload Sequence
- */
-window.addEventListener('load', async () => {
+// --- ASYNC PRELOAD SEQUENCE ---
+async function preloadAndStart() {
   const bar = document.getElementById('loader-bar');
   const text = document.getElementById('loader-text');
   const loader = document.getElementById('loader');
 
-  bar.style.width = '25%';
+  const step = (pct, msg) => new Promise(resolve => {
+    bar.style.width = pct + '%';
+    text.textContent = msg;
+    setTimeout(resolve, 90);
+  });
+
+  await step(25, 'Calculating Rockport Street Splines...');
+  buildTrackSpline();
+
+  await step(55, 'Generating City Blocks & Foliage...');
+  generateScenery();
+
+  await step(85, 'Baking High-Res Asphalt & Apex Curbs...');
+  bakeStaticMap();
+
+  await step(95, 'Connecting Multiplayer Relay...');
   await initFirebase();
-  bar.style.width = '50%';
+
+  await step(100, 'Engines Ready!');
+  resetRace();
+  isLoaded = true;
 
   setTimeout(() => {
-    text.textContent = 'Calculating Spline Corners & Guardrails...';
-    buildSplineData();
-    bar.style.width = '75%';
-
+    loader.style.opacity = '0';
     setTimeout(() => {
-      text.textContent = 'Baking Asphalt, Curbs & City District...';
-      bakePreloadedMap();
-      bar.style.width = '100%';
+      loader.style.display = 'none';
+      const lobbyOverlay = document.getElementById('lobby-overlay');
+      lobbyOverlay.style.display = 'flex';
 
-      setTimeout(() => {
-        resetRace();
-        gameState = 'lobby';
-        loader.style.opacity = '0';
-        setTimeout(() => {
-          loader.style.display = 'none';
-          document.getElementById('lobby-overlay').style.display = 'flex';
+      // Check if opened via an invite link (?room=XXXXX)
+      try {
+        const urlParams = new URLSearchParams(window.location.search);
+        const inviteCode = urlParams.get('room');
+        if (inviteCode) {
+          document.getElementById('join-code-input').value = inviteCode.toUpperCase();
+          document.getElementById('lobby-status').textContent = `Invite detected for Room ${inviteCode.toUpperCase()} — Pick your livery & click JOIN ROOM!`;
+        }
+      } catch (_) {}
+    }, 350);
+  }, 180);
 
-          // Check if opened via an Invite Link (?room=CODE)
-          const params = new URLSearchParams(window.location.search);
-          const invitedRoom = params.get('room');
-          if (invitedRoom) {
-            document.getElementById('join-code-input').value = invitedRoom.toUpperCase();
-            joinMultiplayerRoom(invitedRoom);
-          }
-        }, 350);
-        requestAnimationFrame(gameLoop);
-      }, 200);
-    }, 60);
-  }, 60);
-});
+  requestAnimationFrame(gameLoop);
+}
+
+window.addEventListener('load', preloadAndStart);
 </script>
 </body>
 </html>
